@@ -301,6 +301,8 @@ struct FqRead {
     const char* name; uint16_t nameLen;
     const char* seq;  uint16_t seqLen;
     const char* qual; uint16_t qualLen;
+    // as parsed (before any trim); lets appendRaw() detect an untouched read
+    const char* origSeq=nullptr; uint16_t origLen=0;
     // owned storage for UMI / merged reads (empty => pointers into batch buffer)
     std::string owned;   // concatenated name\0seq\0qual\0
     bool merged=false, written=false;
@@ -324,6 +326,18 @@ struct FqRead {
         s.append(seq,seqLen); s.push_back('\n');
         s.append("+\n",2);
         s.append(qual,qualLen); s.push_back('\n');
+    }
+    // Fast path: when nothing was trimmed and the record still has the raw
+    // layout (name\nseq\n+\nqual\n), the output IS the raw bytes, so one append
+    // replaces the 7 operations above. The layout is verified byte-wise, and
+    // any trim / setOwned falls back to appendToString.
+    bool appendRaw(std::string& s) const {
+        if(seq!=origSeq || seqLen!=origLen) return false;
+        if(seq[seqLen]!='\n') return false;                            // CRLF / odd
+        if(seq[seqLen+1]!='+' || seq[seqLen+2]!='\n') return false;     // '+' line not bare
+        if(qual[qualLen]!='\n') return false;
+        s.append(name,(size_t)((qual+qualLen+1)-name));
+        return true;
     }
 };
 
@@ -1793,6 +1807,7 @@ struct Pipeline {
                 x.name=b.raw1.data()+a.nameOff; x.nameLen=(uint16_t)a.nameLen;
                 x.seq =b.raw1.data()+a.seqOff;  x.seqLen =(uint16_t)a.seqLen;
                 x.qual=b.raw1.data()+a.qualOff; x.qualLen=(uint16_t)a.qualLen;
+                x.origSeq=x.seq; x.origLen=x.seqLen;
                 if(!seMode){
                   const RecDesc& c=f2.recs[i];
                   FqRead& y=b.r2[i];
@@ -1800,6 +1815,7 @@ struct Pipeline {
                   y.name=b.raw2.data()+c.nameOff; y.nameLen=(uint16_t)c.nameLen;
                   y.seq =b.raw2.data()+c.seqOff;  y.seqLen =(uint16_t)c.seqLen;
                   y.qual=b.raw2.data()+c.qualOff; y.qualLen=(uint16_t)c.qualLen;
+                  y.origSeq=y.seq; y.origLen=y.seqLen;
                 }
               }
               if(cfg.fixMGI) for(size_t i=0;i<np;i++){ fixMgiName(b.r1[i]); if(!seMode) fixMgiName(b.r2[i]); }
@@ -1845,11 +1861,16 @@ struct Pipeline {
             int n=(int)b.r1.size();
             double tb=now();
             w.out1buf.clear(); w.out2buf.clear();
+            // Output never exceeds the decompressed input, so one reserve per
+            // batch replaces the ~26 regrowths that the zero-copy move in
+            // prepareMove() would otherwise trigger every batch.
+            if(of1.f) w.out1buf.reserve(b.raw1.size());
+            if(of2.f) w.out2buf.reserve(b.raw2.size());
             if(seMode){
                 for(int i=0;i<n;i++){
                     bool pass=processSingle(b.r1[i],w,cfg,adapterSeq,dup);
                     if(pass && of1.f){
-                        b.r1[i].appendToString(w.out1buf);
+                        if(!b.r1[i].appendRaw(w.out1buf)) b.r1[i].appendToString(w.out1buf);
                     }
                 }
             } else {
@@ -1861,7 +1882,8 @@ struct Pipeline {
                             b.r1[i].appendToString(w.mergedBuf);
                             if(!b.r1[i].merged){ b.r2[i].appendToString(w.mergedBuf); }
                         } else if(of1.f||of2.f||cfg.splitOut){
-                            b.r1[i].appendToString(w.out1buf); b.r2[i].appendToString(w.out2buf);
+                            if(!b.r1[i].appendRaw(w.out1buf)) b.r1[i].appendToString(w.out1buf);
+                            if(!b.r2[i].appendRaw(w.out2buf)) b.r2[i].appendToString(w.out2buf);
                         }
                     }
                 }

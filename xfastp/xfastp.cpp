@@ -698,6 +698,39 @@ struct Stats {
         }
     }
 
+    // Remove the contribution statRead() added for bases [from,to) of a read.
+    // Must be called with the SAME pointers/length statRead() saw (pre-trim).
+    // Lets post-stats be derived as pre+delta: an unchanged read needs no work,
+    // and a tail-trimmed read only rescans the removed tail.
+    void subRange(const char* sp,const char* qp,int from,int to){
+        if(from>=to) return;
+        lengthSum -= (to-from);
+        const int* b2v=b2vTable();
+        for(int i=from;i<to;i++){
+            unsigned char b=(unsigned char)sp[i];
+            unsigned char q=(unsigned char)qp[i];
+            int c=b&7;
+            qualHist[q]--;
+            int ci=i*8+c;
+            contentp[ci] -= 1;
+            bqualp[ci] -= (q-33);
+            if(i>=4){
+                int km=0; bool ok=true;
+                for(int k=i-4;k<=i;k++){
+                    int v=b2v[(unsigned char)sp[k]];
+                    if(v<0){ ok=false; break; }
+                    km=(km<<2)|v;
+                }
+                if(ok) kmer[km]--;
+            }
+        }
+    }
+    // Remove a whole read's contribution (reads counter included).
+    void subRead(const char* sp,const char* qp,int len){
+        reads--;
+        subRange(sp,qp,0,len);
+    }
+
     void add(const Stats& o) {
         for(long i=0;i<CYCLES*8L;i++){
             contentp[i]+=o.contentp[i]; bqualp[i]+=o.bqualp[i];
@@ -900,6 +933,7 @@ struct Duplicate {
 
 struct Worker {
     Stats pre1, pre2, post1, post2;
+    Stats post1d, post2d;   // delta: post = pre + delta (see PostGuard)
     FilterResult fr;
     AdapterResult ar;
     std::vector<long> isize;          // index = insert size
@@ -1075,10 +1109,70 @@ static void trimByMultiFasta(FqRead& r, Worker& w, const std::string& path, int 
 }
 
 // Process one pair. Returns true if the pair passed the filter.
+// ── post-stats as pre+delta ────────────────────────────────────────────────
+// statRead() is the largest single cost in processing (~48% of PROC), and most
+// reads reach post-stats unchanged. Instead of rescanning them we snapshot the
+// read as pre-stats saw it and apply only the difference:
+//   unchanged read    -> delta 0, no scan at all
+//   tail-trimmed read -> subtract just the removed tail
+//   anything else     -> subtract the original, add the current read
+// Only enabled when no option can rewrite bases in place: correctByOverlap()
+// edits batch-owned bytes without touching ptr/len, so ptr+len equality could
+// not prove the read is unchanged. overrep keeps its own sampler state
+// (orReads/orCount) that the range subtraction does not model.
+struct PostSnap { const char* seq; const char* qual; int len; };
+
+static inline void postDelta(Stats& d,const PostSnap& o,const FqRead& r,bool inPost){
+    if(!inPost){ d.subRead(o.seq,o.qual,o.len); return; }
+    if(r.seq==o.seq && r.qual==o.qual){
+        if(r.seqLen==o.len) return;
+        if(r.seqLen<o.len){ d.subRange(o.seq,o.qual,r.seqLen,o.len); return; }
+    }
+    d.subRead(o.seq,o.qual,o.len);
+    d.statRead(r);
+}
+
+// Applies the delta on scope exit so every return path is covered.
+struct PostGuard {
+    Stats& p1; Stats& p2;   // direct post stats (fallback path)
+    Stats& d1; Stats& d2;   // delta stats (post = pre + delta)
+    const PostSnap o1,o2;
+    const FqRead& r1; const FqRead& r2;
+    bool in1=false,in2=false,useDelta;
+    PostGuard(Worker& w,const FqRead& x,const FqRead& y,bool ud)
+        :p1(w.post1),p2(w.post2),d1(w.post1d),d2(w.post2d),
+         o1{x.seq,x.qual,x.seqLen},o2{y.seq,y.qual,y.seqLen},
+         r1(x),r2(y),useDelta(ud){}
+    ~PostGuard(){
+        if(useDelta){
+            postDelta(d1,o1,r1,in1);
+            postDelta(d2,o2,r2,in2);
+        } else {
+            if(in1) p1.statRead(r1);
+            if(in2) p2.statRead(r2);
+        }
+    }
+};
+struct PostGuard1 {
+    Stats& p; Stats& d;
+    const PostSnap o; const FqRead& r;
+    bool in=false,useDelta;
+    PostGuard1(Worker& w,const FqRead& x,bool ud)
+        :p(w.post1),d(w.post1d),o{x.seq,x.qual,x.seqLen},r(x),useDelta(ud){}
+    ~PostGuard1(){
+        if(useDelta) postDelta(d,o,r,in);
+        else if(in)  p.statRead(r);
+    }
+};
+
 static bool processPair(FqRead& a, FqRead& b, bool isizeOwner,
                         Worker& w, const Config& cfg, Duplicate* dup) {
     FqRead& r1=a; FqRead& r2=b;   // trim in place so the sink sees trimmed reads
     w.pre1.statRead(r1); w.pre2.statRead(r2);
+    // post = pre + delta; snapshot taken before any trimming. correction can
+    // rewrite bases in place and overrep keeps sampler state, so both fall
+    // back to a direct post-statRead.
+    PostGuard pg(w,r1,r2,!cfg.overrepEnabled && !cfg.correctionEnabled);
     bool dedupOut = dup && dup->checkPair(r1,r2);
     if(cfg.indexFilterEnabled &&
        (indexMatch(cfg.blacklist1,firstIndexOf(r1),cfg.indexThreshold) ||
@@ -1177,13 +1271,13 @@ static bool processPair(FqRead& a, FqRead& b, bool isizeOwner,
     if(cfg.mergeEnabled && ov.ov){
         mergePair(r1,r2,ov);
         int fm=passFilter(r1,cfg);
-        if(fm==0){ w.fr.passed++; w.post1.statRead(r1); return true; }
+        if(fm==0){ w.fr.passed++; pg.in1=true; return true; }
         return false;
     }
     if(cfg.mergeEnabled && cfg.includeUnmerged && !ov.ov){
         int fa=passFilter(r1,cfg), fb=passFilter(r2,cfg);
-        if(fa==0){ std::string s; r1.appendToString(s); w.mergedBuf+=s; w.fr.passed++; w.post1.statRead(r1); r1.written=true; }
-        if(fb==0){ std::string s; r2.appendToString(s); w.mergedBuf+=s; w.fr.passed++; w.post2.statRead(r2); r2.written=true; }
+        if(fa==0){ std::string s; r1.appendToString(s); w.mergedBuf+=s; w.fr.passed++; pg.in1=true; r1.written=true; }
+        if(fb==0){ std::string s; r2.appendToString(s); w.mergedBuf+=s; w.fr.passed++; pg.in2=true; r2.written=true; }
         return false;
     }
 
@@ -1206,7 +1300,7 @@ static bool processPair(FqRead& a, FqRead& b, bool isizeOwner,
     }
     w.fr.passed++;
     if(dedupOut && cfg.dedup) return false;
-    w.post1.statRead(r1); w.post2.statRead(r2);
+    pg.in1=true; pg.in2=true;
     return true;
 }
 
@@ -1276,6 +1370,7 @@ static void trimBySequence(FqRead& r, Worker& w, const std::string& adapter, int
 // SE processing: stats, optional polyG/adapter trim, filter, post-stats.
 static bool processSingle(FqRead& r, Worker& w, const Config& cfg, const std::string& adapter, Duplicate* dup){
     w.pre1.statRead(r);
+    PostGuard1 pg(w,r,!cfg.overrepEnabled && !cfg.correctionEnabled);
     bool dedupOut = dup && dup->checkRead(r);
     if(cfg.polyGEnabled) trimPolyG(r,w,cfg.polyGMinLen);
     if(!adapter.empty()) trimBySequence(r,w,adapter,0);
@@ -1289,7 +1384,7 @@ static bool processSingle(FqRead& r, Worker& w, const Config& cfg, const std::st
     }
     w.fr.passed++;
     if(dedupOut && cfg.dedup) return false;
-    w.post1.statRead(r);
+    pg.in=true;
     return true;
 }
 
@@ -1813,13 +1908,18 @@ static void writeReport(const Pipeline& p, const Config& cfg){
     Stats pre1,pre2,post1,post2;
     FilterResult fr; AdapterResult ar;
     std::vector<long> isize(512,0); long isizeUnknown=0;
+    // delta mode: workers accumulate only the pre->post difference, so
+    // post = pre + delta. Must match the gate in processPair/processSingle.
+    const bool useDelta = !cfg.overrepEnabled && !cfg.correctionEnabled;
     for(auto* w:p.workers){
         pre1.add(w->pre1); pre2.add(w->pre2);
-        post1.add(w->post1); post2.add(w->post2);
+        if(useDelta){ post1.add(w->post1d); post2.add(w->post2d); }
+        else        { post1.add(w->post1);  post2.add(w->post2);  }
         fr.add(w->fr); ar.add(w->ar);
         for(size_t i=0;i<isize.size();i++) isize[i]+=w->isize[i];
         isizeUnknown+=w->isizeUnknown;
     }
+    if(useDelta){ post1.add(pre1); post2.add(pre2); }
     pre1.summarize(); pre2.summarize(); post1.summarize(); post2.summarize();
 
     auto rate=[](long a,long b){ return b? (double)a/(double)b : 0.0; };

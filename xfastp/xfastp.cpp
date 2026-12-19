@@ -1692,10 +1692,12 @@ struct BatchOutput {
 struct Pipeline {
     Config cfg;
     FileReader f1, f2;
-    // Ring size. The reader holds a slot while it fills it, each worker holds
-    // one while it processes, and the writer is downstream of both, so the ring
-    // must exceed the worker count or the reader stalls. Four extra slots keep
-    // the reader ahead of the workers instead of running lock-step with them.
+    // Ring size, i.e. how far the reader may run ahead of the workers. There is
+    // no deadlock floor: the reader releases its slot as soon as the batch is
+    // filled, so even NB=1 completes (measured). What NB buys is decoupling -
+    // at NB=1 the reader and the workers run lock-step and the run is ~70%
+    // slower (m1, w=4: 2.82 s at NB=1 against 1.64 s at NB=3). Throughput is
+    // flat from about NB=3 upward, so w+4 is headroom rather than a requirement.
     int NB=0;   // set from cfg.workers in init
     std::vector<Batch> batches;
     std::vector<int> state; // 0 EMPTY, 1 FILLING, 2 FILLED
@@ -1735,7 +1737,7 @@ struct Pipeline {
         adapterSeq = seMode ? c.adapterSeq1 : "";
         f1.open(c.in1.c_str(),c.decompThreads,false,c.indexDir);
         if(!seMode) f2.open(c.in2.c_str(),c.decompThreads,false,c.indexDir);
-        NB = c.workers + 2 + 4;
+        NB = c.workers + 4;
         batches.resize(NB); state.assign(NB,0);
         for(int i=0;i<cfg.workers;i++){
             Worker* w=new Worker(i);

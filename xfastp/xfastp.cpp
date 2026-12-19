@@ -29,6 +29,8 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
+#include <x86intrin.h>
+#include <atomic>
 #include <algorithm>
 #include <immintrin.h>
 #include <unistd.h>
@@ -54,6 +56,23 @@ static std::mutex g_tm2;
 static void addT(double& a,double v){ std::lock_guard<std::mutex> l(g_tm2); a+=v; }
 static double threadCpu(){ timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts); return ts.tv_sec+ts.tv_nsec*1e-9; }
 static double g_procCpu=0;
+
+// ── phase profiling (--profile) ───────────────────────────────────────────────
+// Per-phase rdtsc accumulators inside the worker. Off by default: the timers
+// cost ~25% extra PROC time, so they must never be on for a timing run. Share
+// is reported relative to the measured total, which makes the breakdown valid
+// even though absolute cpu-s are inflated.
+static bool g_profile=false;
+enum Phase { PH_PRESTAT=0, PH_DUP, PH_TRIM, PH_REVCOMP, PH_OVERLAP, PH_ADAPTER,
+              PH_FILTER, PH_POST, PH_APPEND, PH_PREP, PH_SUBMIT, PH_POOL, PH_N };
+static const char* g_phName[PH_N]={"pre_stat","dup","trim","revcomp","overlap",
+    "adapter","filter","post_stat","append","compress","submit","pool"};
+static std::atomic<uint64_t> g_ph[PH_N];
+struct PhT {
+    int p; uint64_t t0;
+    PhT(int x):p(x),t0(g_profile?__rdtsc():0){}
+    ~PhT(){ if(t0) g_ph[p].fetch_add(__rdtsc()-t0,std::memory_order_relaxed); }
+};
 
 // ───────────────────────────── Known adapters (from fastp) ─────────────────────────────
 static const char* const kKnownAdapters[] = {
@@ -1174,6 +1193,7 @@ static void trimByMultiFasta(FqRead& r, Worker& w, const std::string& path, int 
 struct PostSnap { const char* seq; const char* qual; int len; };
 
 static inline void postDelta(Stats& d,const PostSnap& o,const FqRead& r,bool inPost){
+    PhT _t(PH_POST);
     if(!inPost){ d.subRead(o.seq,o.qual,o.len); return; }
     if(r.seq==o.seq && r.qual==o.qual){
         if(r.seqLen==o.len) return;
@@ -1219,12 +1239,12 @@ struct PostGuard1 {
 static bool processPair(FqRead& a, FqRead& b, bool isizeOwner,
                         Worker& w, const Config& cfg, Duplicate* dup) {
     FqRead& r1=a; FqRead& r2=b;   // trim in place so the sink sees trimmed reads
-    w.pre1.statRead(r1); w.pre2.statRead(r2);
+    { PhT _t(PH_PRESTAT); w.pre1.statRead(r1); w.pre2.statRead(r2); }
     // post = pre + delta; snapshot taken before any trimming. correction can
     // rewrite bases in place and overrep keeps sampler state, so both fall
     // back to a direct post-statRead.
     PostGuard pg(w,r1,r2,!cfg.overrepEnabled && !cfg.correctionEnabled);
-    bool dedupOut = dup && dup->checkPair(r1,r2);
+    bool dedupOut; { PhT _t(PH_DUP); dedupOut = dup && dup->checkPair(r1,r2); }
     if(cfg.indexFilterEnabled &&
        (indexMatch(cfg.blacklist1,firstIndexOf(r1),cfg.indexThreshold) ||
         indexMatch(cfg.blacklist2,lastIndexOf(r2),cfg.indexThreshold))){
@@ -1235,8 +1255,10 @@ static bool processPair(FqRead& a, FqRead& b, bool isizeOwner,
 
     // fastp order: fixed trim + quality cut, polyG, overlap/adapter, polyX, maxLen
     int ft1=0, ft2=0;
-    bool ok1=trimAndCut(r1,cfg.trimFront1,cfg.trimTail1,ft1,cfg);
-    bool ok2=trimAndCut(r2,cfg.trimFront2,cfg.trimTail2,ft2,cfg);
+    bool ok1,ok2;
+    { PhT _t(PH_TRIM);
+      ok1=trimAndCut(r1,cfg.trimFront1,cfg.trimTail1,ft1,cfg);
+      ok2=trimAndCut(r2,cfg.trimFront2,cfg.trimTail2,ft2,cfg); }
     if(!ok1 || !ok2){
         w.fr.tooShort++;
         return false;
@@ -1248,13 +1270,14 @@ static bool processPair(FqRead& a, FqRead& b, bool isizeOwner,
     OvResult ov={false,0,0,0}, ovA={false,0,0,0};
     if(cfg.adapterEnabled || isizeOwner || cfg.correctionEnabled){
         char rc[512];
-        revcomp(r2.seq,rc,r2.seqLen);
+        { PhT _t(PH_REVCOMP); revcomp(r2.seq,rc,r2.seqLen); }
+        { PhT _t(PH_OVERLAP);
         ov=overlapAnalyze(r1.seq,r1.seqLen,rc,r2.seqLen,
                           cfg.overlapDiffLimit,cfg.overlapRequire,cfg.overlapDiffPercent);
         ovA = cfg.allowGapOverlap
             ? overlapAnalyzeGap(r1.seq,r1.seqLen,rc,r2.seqLen,
                                 cfg.overlapDiffLimit,cfg.overlapRequire,cfg.overlapDiffPercent)
-            : ov;
+            : ov; }
     }
     if(cfg.correctionEnabled) correctByOverlap(r1,r2,ov,w);
 
@@ -1272,6 +1295,7 @@ static bool processPair(FqRead& a, FqRead& b, bool isizeOwner,
 
     // PE adapter-sequence fallback when overlap did not trim
     if(cfg.adapterEnabled && !ovTrimmed){
+        PhT _t(PH_ADAPTER);
         if(!cfg.adapterSeq1.empty() && cfg.adapterSeq1!="auto") trimBySequence(r1,w,cfg.adapterSeq1,0);
         if(!cfg.adapterSeq2.empty() && cfg.adapterSeq2!="auto") trimBySequence(r2,w,cfg.adapterSeq2,1);
         if(!cfg.adapterFasta.empty()){
@@ -1332,8 +1356,8 @@ static bool processPair(FqRead& a, FqRead& b, bool isizeOwner,
         return false;
     }
 
-    int f1=passFilter(r1,cfg);
-    int f2=passFilter(r2,cfg);
+    int f1,f2;
+    { PhT _t(PH_FILTER); f1=passFilter(r1,cfg); f2=passFilter(r2,cfg); }
     int result=std::max(f1,f2);
     if(isDimer) result=19; // FAIL_ADAPTER_DIMER
     if(result!=0){
@@ -1824,7 +1848,7 @@ struct Pipeline {
             uout1.flush(bo.u1); uout2.flush(bo.u2); fout.flush(bo.fail);
             // only the two main buffers are recycled; the rest are small and
             // would pollute the pool with wrong-sized entries
-            poolRelease(std::move(bo.s1)); poolRelease(std::move(bo.s2));
+            { PhT _t(PH_POOL); poolRelease(std::move(bo.s1)); poolRelease(std::move(bo.s2)); }
             addT(g_writeT,now()-tw);
         }
     }
@@ -1953,8 +1977,9 @@ struct Pipeline {
             // Recycled buffers: output never exceeds the decompressed input, so
             // raw.size() is a sufficient reservation, and the pool keeps the
             // capacity across batches instead of reallocating every time.
+            { PhT _t(PH_POOL);
             if(of1.f) poolAcquire(w.out1buf,b.raw1.size()); else w.out1buf.clear();
-            if(of2.f) poolAcquire(w.out2buf,b.raw2.size()); else w.out2buf.clear();
+            if(of2.f) poolAcquire(w.out2buf,b.raw2.size()); else w.out2buf.clear(); }
             if(seMode){
                 for(int i=0;i<n;i++){
                     bool pass=processSingle(b.r1[i],w,cfg,adapterSeq,dup);
@@ -1971,6 +1996,7 @@ struct Pipeline {
                             b.r1[i].appendToString(w.mergedBuf);
                             if(!b.r1[i].merged){ b.r2[i].appendToString(w.mergedBuf); }
                         } else if(of1.f||of2.f||cfg.splitOut){
+                            PhT _t(PH_APPEND);
                             if(!b.r1[i].appendRaw(w.out1buf)) b.r1[i].appendToString(w.out1buf);
                             if(!b.r2[i].appendRaw(w.out2buf)) b.r2[i].appendToString(w.out2buf);
                         }
@@ -1990,14 +2016,15 @@ struct Pipeline {
                 if(ovout.f && !w.overlappedBuf.empty()){ std::lock_guard<std::mutex> l(outMtx); fwrite(w.overlappedBuf.data(),1,w.overlappedBuf.size(),ovout.f); }
             } else {
                 BatchOutput bo; bo.tid=tid;
+                { PhT _t(PH_PREP);
                 bo.s1       = of1.prepareMove(tid,w.out1buf);
                 bo.s2       = of2.prepareMove(tid,w.out2buf);
                 bo.merged   = mout.prepareMove(tid,w.mergedBuf);
                 bo.ov       = ovout.prepareMove(tid,w.overlappedBuf);
                 bo.u1       = uout1.prepareMove(tid,w.unpairedBuf1);
                 bo.u2       = uout2.prepareMove(tid,w.unpairedBuf2);
-                bo.fail     = fout.prepareMove(tid,w.failedBuf);
-                submitOutput(b.seqno,std::move(bo));
+                bo.fail     = fout.prepareMove(tid,w.failedBuf); }
+                { PhT _t(PH_SUBMIT); submitOutput(b.seqno,std::move(bo)); }
             }
             w.out1buf.clear(); w.out2buf.clear();
             w.unpairedBuf1.clear(); w.unpairedBuf2.clear(); w.failedBuf.clear();
@@ -2368,7 +2395,7 @@ static void usage(){
       "usage: xfastp -i R1.gz [-I R2.gz] [-o out1.fq -O out2.fq] [-j report.json]\n"
       "          [-w workers] [-d decomp_threads] [-c chunk_MB]  (default 4/1/64)\n"
       "          [-a adapter_seq] [--detect_adapter_for_pe] [--no-polyg] [--no-adapter]\n"
-      "          [--compress_engine isal|libdeflate] [-z compression_level]\n"
+      "          [--compress_engine isal|libdeflate] [-z compression_level]\n          [--profile]  per-phase timing breakdown (adds ~25% processing overhead)\n"
       "          (-I omitted => single-end; -a auto-detects adapter for SE)\n");
 }
 int main(int argc,char** argv){
@@ -2475,6 +2502,7 @@ int main(int argc,char** argv){
         else if(a=="-w"||a=="--thread") cfg.workers=atoi(next().c_str());
         else if(a=="-z"||a=="--compression") cfg.compression=atoi(next().c_str());
         else if(a=="--compress_engine") cfg.compressEngine=next();
+        else if(a=="--profile") g_profile=true;
         else if(a=="-p") cfg.parseThreads=atoi(next().c_str());
         else if(a=="-d") cfg.decompThreads=atoi(next().c_str());
         else if(a=="-c") cfg.chunkBytes=atoll(next().c_str())<<20;
@@ -2557,6 +2585,17 @@ int main(int argc,char** argv){
     long procReads=0; for(auto* w:p.workers) procReads+=w->pre1.reads;
     fprintf(stderr,"[xfastp] PROC: %.3f cpu-s for %ld reads = %.2f M reads/cpu-s\n",
             g_procCpu, procReads, procReads/1e6/g_procCpu);
+    {
+        uint64_t sum=0; for(int i=0;i<PH_N;i++) sum+=g_ph[i].load();
+        if(sum>0){
+            fprintf(stderr,"[xfastp] PHASES (share of measured worker time):\n");
+            for(int i=0;i<PH_N;i++){
+                uint64_t v=g_ph[i].load();
+                if(!v) continue;
+                fprintf(stderr,"[xfastp]   %-10s %5.1f%%\n",g_phName[i],100.0*v/sum);
+            }
+        }
+    }
     fprintf(stderr,"[xfastp] time used: %.3f s\n", t1-t0);
     return 0;
 }

@@ -885,10 +885,14 @@ struct Duplicate {
     }
     inline void seq2pos(const char* data,int len,uint64_t* pos,int posOffset=0){
         // Transposed prime table -> for a fixed buffer i, primes for consecutive
-        // q are contiguous (pseq[i*512 + (q&511)]). Process 4 q at a time with
-        // plain AVX2 loads + 32x32->64 multiply (values fit 32-bit).
+        // q are contiguous (pseq[i*512 + (q&511)]), so the 4 primes of a window
+        // are one unaligned load unless the window straddles the 512 boundary.
+        // Products accumulate in vector registers and are reduced once at the
+        // end, instead of a store + 4 scalar loads per window per buffer.
         const int m=mBufNum;
         const uint64_t* P0=&pseq[0];
+        __m256i acc[8];
+        for(int i=0;i<m;i++) acc[i]=_mm256_setzero_si256();
         int q=0;
         for(; q+4<=len; q+=4){
             int32_t b0=SEQ_HASH_VAL[(unsigned char)data[q  ]];
@@ -898,15 +902,28 @@ struct Duplicate {
             __m256i mult=_mm256_set_epi64x(b3+posOffset+q+3,b2+posOffset+q+2,
                                            b1+posOffset+q+1,b0+posOffset+q);
             int j0=(q+posOffset)&(PLEN-1);
-            // handle wrap within the 4-lane window by per-lane index
-            int j[4]={j0,(j0+1)&(PLEN-1),(j0+2)&(PLEN-1),(j0+3)&(PLEN-1)};
-            for(int i=0;i<m;i++){
-                const uint64_t* pf=P0+(size_t)i*PLEN;
-                __m256i pr=_mm256_set_epi64x(pf[j[3]],pf[j[2]],pf[j[1]],pf[j[0]]);
-                __m256i prod=_mm256_mul_epu32(pr,mult);
-                uint64_t pt[4]; _mm256_storeu_si256((__m256i*)pt,prod);
-                pos[i]+=pt[0]+pt[1]+pt[2]+pt[3];
+            if(j0+3<PLEN){
+                // contiguous window: one 256-bit load per buffer
+                for(int i=0;i<m;i++){
+                    const uint64_t* pf=P0+(size_t)i*PLEN+j0;
+                    __m256i pr=_mm256_loadu_si256((const __m256i*)pf);
+                    acc[i]=_mm256_add_epi64(acc[i],_mm256_mul_epu32(pr,mult));
+                }
+            } else {
+                // straddles the table end (3 of 512 offsets): per-lane gather
+                int j[4]={j0,(j0+1)&(PLEN-1),(j0+2)&(PLEN-1),(j0+3)&(PLEN-1)};
+                for(int i=0;i<m;i++){
+                    const uint64_t* pf=P0+(size_t)i*PLEN;
+                    __m256i pr=_mm256_set_epi64x(pf[j[3]],pf[j[2]],pf[j[1]],pf[j[0]]);
+                    acc[i]=_mm256_add_epi64(acc[i],_mm256_mul_epu32(pr,mult));
+                }
             }
+        }
+        for(int i=0;i<m;i++){
+            __m128i s=_mm_add_epi64(_mm256_castsi256_si128(acc[i]),
+                                    _mm256_extracti128_si256(acc[i],1));
+            s=_mm_add_epi64(s,_mm_unpackhi_epi64(s,s));
+            pos[i]+=(uint64_t)_mm_cvtsi128_si64(s);
         }
         for(; q<len;q++){
             uint64_t base=SEQ_HASH_VAL[(unsigned char)data[q]];

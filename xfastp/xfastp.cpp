@@ -462,11 +462,22 @@ static inline int mmFull(const char* a, const char* b, int len) {
     for (; i<len; i++) if (a[i]!=b[i]) mm++;
     return mm;
 }
-static inline char compBase(char c) {
-    switch(c){case 'A':return 'T';case 'T':return 'A';case 'C':return 'G';case 'G':return 'C';default:return 'N';}
-}
+// Complement as a 256-entry table built before main, so the lookup is a
+// single load. The switch it replaces cost a branch per base, and revcomp()
+// runs over every read of every pair (~9% of processing).
+struct CompTable {
+    char t[256];
+    CompTable(){
+        for(int i=0;i<256;i++) t[i]='N';
+        t[(unsigned char)'A']='T'; t[(unsigned char)'T']='A';
+        t[(unsigned char)'C']='G'; t[(unsigned char)'G']='C';
+    }
+};
+static const CompTable g_comp;
+static inline char compBase(char c) { return g_comp.t[(unsigned char)c]; }
 static void revcomp(const char* src, char* dst, int n) {
-    for (int i=0;i<n;i++) dst[i]=compBase(src[n-1-i]);
+    const char* t=g_comp.t;
+    for (int i=0;i<n;i++) dst[i]=t[(unsigned char)src[n-1-i]];
 }
 
 struct OvResult { bool ov; int offset, ovlen, diff; };

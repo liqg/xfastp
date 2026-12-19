@@ -1692,7 +1692,11 @@ struct BatchOutput {
 struct Pipeline {
     Config cfg;
     FileReader f1, f2;
-    static const int NB=16;
+    // Ring size. The reader holds a slot while it fills it, each worker holds
+    // one while it processes, and the writer is downstream of both, so the ring
+    // must exceed the worker count or the reader stalls. Four extra slots keep
+    // the reader ahead of the workers instead of running lock-step with them.
+    int NB=0;   // set from cfg.workers in init
     std::vector<Batch> batches;
     std::vector<int> state; // 0 EMPTY, 1 FILLING, 2 FILLED
     std::mutex mtx;
@@ -1731,6 +1735,7 @@ struct Pipeline {
         adapterSeq = seMode ? c.adapterSeq1 : "";
         f1.open(c.in1.c_str(),c.decompThreads,false,c.indexDir);
         if(!seMode) f2.open(c.in2.c_str(),c.decompThreads,false,c.indexDir);
+        NB = c.workers + 2 + 4;
         batches.resize(NB); state.assign(NB,0);
         for(int i=0;i<cfg.workers;i++){
             Worker* w=new Worker(i);

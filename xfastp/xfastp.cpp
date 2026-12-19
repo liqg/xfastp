@@ -364,8 +364,16 @@ struct Config {
     std::string json;
     int workers = 4;
     int parseThreads = 1;        // retained for CLI compat; parse is now free
-    int decompThreads = 4;
-    int64_t chunkBytes = 4LL<<20;
+    // One inflate thread per file. rapidgzip's block parallelism gives little at
+    // low thread counts and the two files already run concurrently, so d=2 was
+    // measured 55% slower than d=1 under load (memory-bandwidth contention).
+    int decompThreads = 1;
+    // 64MB per batch. At the previous 4MB default a 400M-pair run is ~70k
+    // batches instead of ~4.4k, and the per-batch handoff dominates: m400 took
+    // 301 s at 4MB against ~200 s at 64MB. Larger chunks stop paying off
+    // (128MB and 256MB were measured slower) because rapidgzip loses block
+    // parallelism inside one chunk.
+    int64_t chunkBytes = 64LL<<20;
     // fastp defaults
     char qualifiedQual = '0';    // Q15? fastp default qualifiedQual='0' (Q15)
     int unqualifiedPercentLimit = 40;
@@ -2329,7 +2337,7 @@ static void discoverOverRep(const char* path,int threads,int seqlen,
 static void usage(){
     fprintf(stderr,
       "usage: xfastp -i R1.gz [-I R2.gz] [-o out1.fq -O out2.fq] [-j report.json]\n"
-      "          [-w workers] [-d decomp_threads] [-c chunk_MB]  (default 4/4/4)\n"
+      "          [-w workers] [-d decomp_threads] [-c chunk_MB]  (default 4/1/64)\n"
       "          [-a adapter_seq] [--detect_adapter_for_pe] [--no-polyg] [--no-adapter]\n"
       "          [--compress_engine isal|libdeflate] [-z compression_level]\n"
       "          (-I omitted => single-end; -a auto-detects adapter for SE)\n");

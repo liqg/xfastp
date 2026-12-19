@@ -35,7 +35,7 @@
 #include <sys/stat.h>
 #include <libdeflate.h>
 #include "isa-l/igzip_lib.h"
-#include <sys/mman.h>
+#include <malloc.h>
 #include <zlib.h>
 
 extern "C" {
@@ -867,10 +867,11 @@ struct Duplicate {
         else if(accuracy==6){ mBytesPerBuf*=8; mBufNum*=4; }
         mOffsetMask=(uint64_t)PLEN*mBufNum-1;
         size_t nwords=(size_t)(mBytesPerBuf/8)*mBufNum;
-        bits=(uint64_t*)mmap(nullptr,nwords*8,PROT_READ|PROT_WRITE,
-                             MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
-        if(bits==MAP_FAILED){ fprintf(stderr,"dup mmap failed\n"); exit(1); }
-        madvise(bits,nwords*8,MADV_WILLNEED);
+        // Heap allocation instead of mmap: mmap/munmap of a multi-GB region is
+        // the least predictable part of the run. new[]() zero-fills up front,
+        // so the cost is one fixed startup memset rather than per-page faults.
+        bits=new uint64_t[nwords]();
+        if(!bits){ fprintf(stderr,"dup alloc failed\n"); exit(1); }
         // fastp prime sequence: start 10000, ++, test prime, then +=10000
         primes.resize((size_t)PLEN*mBufNum);
         uint64_t number=10000, count=0;
@@ -959,7 +960,7 @@ struct Duplicate {
         return d;
     }
     double rate() const { long t=total.load(); return t? (double)dups.load()/(double)t : 0.0; }
-    ~Duplicate(){ if(bits) munmap(bits,(size_t)(mBytesPerBuf/8)*mBufNum); }
+    ~Duplicate(){ delete[] bits; }
 };
 
 struct Worker {
@@ -1546,6 +1547,27 @@ static void phred64To33(FqRead& r){
 // Output sink: plain FILE* or libdeflate-gzip (one compressor per worker).
 // Each worker compresses its own batch into a standalone gzip member, then
 // writes under outMtx. Members concatenate into a valid gzip stream.
+// Output buffers are ~64MB, above glibc's mmap threshold, so without recycling
+// every batch is an mmap/munmap pair whose cost swings with system state. The
+// writer hands buffers back after flushing and workers take them again, so the
+// allocation happens once per worker instead of once per batch.
+static std::mutex g_poolMtx;
+static std::vector<std::string> g_pool;
+
+static void poolAcquire(std::string& dst,size_t cap){
+    {
+        std::lock_guard<std::mutex> l(g_poolMtx);
+        if(!g_pool.empty()){ dst=std::move(g_pool.back()); g_pool.pop_back(); }
+    }
+    dst.clear();   // a recycled buffer still holds the previous batch's bytes
+    if(dst.capacity()<cap) dst.reserve(cap);
+}
+static void poolRelease(std::string&& b){
+    if(b.capacity()==0) return;
+    std::lock_guard<std::mutex> l(g_poolMtx);
+    if(g_pool.size()<64) g_pool.push_back(std::move(b));
+}
+
 struct OutSink {
     FILE* f=nullptr;
     bool gz=false;
@@ -1752,6 +1774,9 @@ struct Pipeline {
             of1.flush(bo.s1); of2.flush(bo.s2);
             mout.flush(bo.merged); ovout.flush(bo.ov);
             uout1.flush(bo.u1); uout2.flush(bo.u2); fout.flush(bo.fail);
+            // only the two main buffers are recycled; the rest are small and
+            // would pollute the pool with wrong-sized entries
+            poolRelease(std::move(bo.s1)); poolRelease(std::move(bo.s2));
             addT(g_writeT,now()-tw);
         }
     }
@@ -1877,12 +1902,11 @@ struct Pipeline {
             Batch& b=batches[idx];
             int n=(int)b.r1.size();
             double tb=now();
-            w.out1buf.clear(); w.out2buf.clear();
-            // Output never exceeds the decompressed input, so one reserve per
-            // batch replaces the ~26 regrowths that the zero-copy move in
-            // prepareMove() would otherwise trigger every batch.
-            if(of1.f) w.out1buf.reserve(b.raw1.size());
-            if(of2.f) w.out2buf.reserve(b.raw2.size());
+            // Recycled buffers: output never exceeds the decompressed input, so
+            // raw.size() is a sufficient reservation, and the pool keeps the
+            // capacity across batches instead of reallocating every time.
+            if(of1.f) poolAcquire(w.out1buf,b.raw1.size()); else w.out1buf.clear();
+            if(of2.f) poolAcquire(w.out2buf,b.raw2.size()); else w.out2buf.clear();
             if(seMode){
                 for(int i=0;i<n;i++){
                     bool pass=processSingle(b.r1[i],w,cfg,adapterSeq,dup);

@@ -60,19 +60,41 @@ static double g_decCpu=0,g_readCpu=0,g_writeCpu=0;   // --profile: thread cpu by
 
 // ── phase profiling (--profile) ───────────────────────────────────────────────
 // Per-phase rdtsc accumulators inside the worker. Off by default: the timers
-// cost ~25% extra PROC time, so they must never be on for a timing run. Share
-// is reported relative to the measured total, which makes the breakdown valid
+// cost extra PROC time, so they must never be on for a timing run. Share is
+// reported relative to the measured total, which makes the breakdown valid
 // even though absolute cpu-s are inflated.
 static bool g_profile=false;
 enum Phase { PH_PRESTAT=0, PH_DUP, PH_TRIM, PH_REVCOMP, PH_OVERLAP, PH_ADAPTER,
               PH_FILTER, PH_POST, PH_APPEND, PH_PREP, PH_SUBMIT, PH_POOL, PH_N };
 static const char* g_phName[PH_N]={"pre_stat","dup","trim","revcomp","overlap",
     "adapter","filter","post_stat","append","compress","submit","pool"};
-static std::atomic<uint64_t> g_ph[PH_N];
+// Per-thread accumulators. A shared atomic per phase costs one lock-prefixed
+// write per timed scope, about nine per read pair, and those barriers
+// serialize the cache misses inside the timed region -- so a shared counter
+// inflates exactly the phases it is measuring. Each thread accumulates in its
+// own cache-line aligned slot and the report sums them.
+struct alignas(64) PhAcc { uint64_t v[PH_N]; };
+static const int kPhSlots=128;
+static PhAcc g_phSlots[kPhSlots];
+static std::atomic<int> g_phNext{0};
+static PhAcc* phSlot(){
+    static thread_local PhAcc* s=nullptr;
+    if(!s){
+        int i=g_phNext.fetch_add(1,std::memory_order_relaxed);
+        s=&g_phSlots[i<kPhSlots?i:kPhSlots-1];
+    }
+    return s;
+}
+static uint64_t phSum(int p){
+    uint64_t t=0;
+    int n=std::min(g_phNext.load(),kPhSlots);
+    for(int i=0;i<n;i++) t+=g_phSlots[i].v[p];
+    return t;
+}
 struct PhT {
-    int p; uint64_t t0;
-    PhT(int x):p(x),t0(g_profile?__rdtsc():0){}
-    ~PhT(){ if(t0) g_ph[p].fetch_add(__rdtsc()-t0,std::memory_order_relaxed); }
+    int p; uint64_t t0; PhAcc* a;
+    PhT(int x):p(x),t0(g_profile?__rdtsc():0),a(t0?phSlot():nullptr){}
+    ~PhT(){ if(t0) a->v[p]+=__rdtsc()-t0; }
 };
 
 // ───────────────────────────── Known adapters (from fastp) ─────────────────────────────
@@ -2804,11 +2826,11 @@ int main(int argc,char** argv){
         fprintf(stderr,"[xfastp] PROF tsc_hz=%.0f reads=%ld\n",hz,procReads);
         fprintf(stderr,"[xfastp] PROF thread cpu-s: worker=%.3f dec=%.3f reader=%.3f writer=%.3f\n",
                 g_procCpu,g_decCpu,g_readCpu,g_writeCpu);
-        uint64_t sum=0; for(int i=0;i<PH_N;i++) sum+=g_ph[i].load();
+        uint64_t sum=0; for(int i=0;i<PH_N;i++) sum+=phSum(i);
         if(sum>0){
             fprintf(stderr,"[xfastp] PROF phase seconds (rdtsc/hz):\n");
             for(int i=0;i<PH_N;i++){
-                uint64_t v=g_ph[i].load();
+                uint64_t v=phSum(i);
                 if(!v) continue;
                 fprintf(stderr,"[xfastp]   %-10s %8.3f s  %5.1f%%\n",g_phName[i],
                         (double)v/hz,100.0*v/sum);

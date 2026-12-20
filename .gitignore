@@ -1,44 +1,11 @@
-# Only the C++ program (src/*.cpp + Makefile) is tracked in git.
-# Everything else stays on disk but is ignored.
+# Deny by default; re-include only what is tracked.
+*
+!.gitignore
+!Makefile
+!LICENSE
+!README.md
+!src/
+!src/*.cpp
 
-# Papers, figures, benchmark data/logs/scripts
-paper/
-bench/
-*.json
-*.log
-*.html
-*.pdf
-*.png
-
-# Third-party / reference checkouts (they carry their own .git)
-fastp/
-deps/
-out/
-data/
-
-# Paper workspace (separate git repository)
-xfastp_paper/
-
-# Build artifacts and binaries
-*.o
-*.a
-*.so
-*.so.*
-xfastp
-build/
-src/*.bak
-src/*.nb8
-src/*.pre_*
-src/*.mavx2
-Makefile.bak
-
-# Indexes and large intermediates
-*.idx
-*.gzi
-*.fq
-*.fq.gz
-*.fastq
-*.fastq.gz
-
-# Local backup of non-code files (extract as needed)
-tmp/
+# Future additions (add here when the files exist):
+#   !deps/rapidgzip/    (or keep as a submodule)

@@ -4,8 +4,10 @@ A fastp-compatible FASTQ preprocessor that keeps the same statistics, filters,
 trimming and reports as fastp, but reorganizes the data path so that wall-clock
 time approaches the cost of decompression alone.
 
-xfastp is an independent implementation: it does not link to or include any fastp
-code. fastp is used only as a baseline and a compatibility reference.
+xfastp is an optimization of fastp's design: it follows fastp's options, filters and
+algorithms so that the output is comparable, but it does not link to or include any
+fastp code. fastp is used as the baseline for the benchmarks and the compatibility
+checks.
 
 ## How it works
 

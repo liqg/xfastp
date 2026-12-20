@@ -40,3 +40,6 @@ Makefile.bak
 *.fq.gz
 *.fastq
 *.fastq.gz
+
+# Local backup of non-code files (extract as needed)
+tmp/

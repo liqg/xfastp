@@ -332,6 +332,7 @@ struct FqRead {
         name=owned.data(); nameLen=(uint16_t)n.size();
         seq=owned.data()+n.size()+1; seqLen=(uint16_t)sq.size();
         qual=owned.data()+n.size()+1+sq.size()+1; qualLen=(uint16_t)q.size();
+        origSeq=seq; origLen=seqLen;
     }
     void setOwnedName(const std::string& n){
         std::string sq(seq,seqLen), q(qual,qualLen);
@@ -341,6 +342,14 @@ struct FqRead {
     void trimFront(int n) { if (n>seqLen) n=seqLen; seq+=n; qual+=n; seqLen-=n; qualLen-=n; }
     void trimTail(int n)  { if (n>seqLen) n=seqLen; seqLen-=n; qualLen-=n; }
     void resize(int n) { if (n>=0 && n<seqLen) { seqLen=n; qualLen=n; } }
+    // fastp trims in place, so --failed_out carries the read as it is at that
+    // point (post-trim), tagged with the reason
+    void appendToStringWithTag(std::string& s, const char* tag) const {
+        s.append(name,nameLen); s.push_back(' '); s.append(tag,strlen(tag)); s.push_back('\n');
+        s.append(seq,seqLen); s.push_back('\n');
+        s.append("+\n",2);
+        s.append(qual,qualLen); s.push_back('\n');
+    }
     void appendToString(std::string& s) const {
         s.append(name,nameLen); s.push_back('\n');
         s.append(seq,seqLen); s.push_back('\n');
@@ -404,7 +413,8 @@ struct Config {
     double overlapDiffPercent = 0.20;
     int insertSizeMax = 512;
     bool adapterEnabled = true;
-    bool polyGEnabled = false;   // fastp auto-detection: off for this data
+    bool polyGEnabled = false;   // resolved in main: fastp auto-detects two-colour data
+    int polyGMode = 0;           // 0=auto (fastp), 1=--trim_poly_g, 2=--disable_trim_poly_g
     int polyGMinLen = 10;
     bool outputPlain = false;
     std::string indexDir = "xfastp.idx";
@@ -413,7 +423,7 @@ struct Config {
     bool detectAdapterForPE = false;
     std::string adapterFasta;
     bool allowGapOverlap = false;
-    int dimerMaxLen = 10;
+    int dimerMaxLen = 2;        // fastp default
 
     // filtering (fastp defaults; CLI-overridable)
     int avgQualReq = 0;               // --average_qual
@@ -460,13 +470,26 @@ struct Config {
     bool htmlEnabled=false; std::string reportTitle="fastp report";
     bool overrepEnabled=false; int overrepSampling=20;
     std::map<std::string,long> overRepCand[2];
-    bool dupEval=true, dedup=false; int dupAccuracy=1;
+    bool dupEval=true, dedup=false; int dupAccuracy=1; bool dupAccuracyGiven=false;
 
     // extra outputs
     std::string unpaired1, unpaired2, failedOut;
 };
 
 // ───────────────────────────── SIMD helpers (no dispatch) ─────────────────────────────
+static const char* kFailedType(int code){
+    switch(code){
+        case 4:  return "failed_polyx_filter";
+        case 8:  return "failed_bad_overlap";
+        case 12: return "failed_too_many_n_bases";
+        case 16: return "failed_too_short";
+        case 17: return "failed_too_long";
+        case 20: return "failed_quality_filter";
+        case 24: return "failed_low_complexity";
+        case 28: return "failed_adapter_dimer";
+        default: return "";
+    }
+}
 static inline int mmBounded(const char* a, const char* b, int len, int limit) {
     int i=0, mm=0;
     for (; i+32<=len; i+=32) {
@@ -511,7 +534,6 @@ static void revcomp(const char* src, char* dst, int n) {
 struct OvResult { bool ov; int offset, ovlen, diff; };
 static OvResult overlapAnalyze(const char* s1,int len1,const char* s2,int len2,
                                int diffLimit,int overlapRequire,double dpl) {
-    if(len1<=0 || len2<=0) return {false,0,0,0};
     const int CCR=50;
     auto accept=[&](const char* a,const char* b,int olen,int lim,int& diff)->bool{
         int pp=olen<CCR?olen:CCR;
@@ -547,12 +569,12 @@ static std::vector<std::string> loadIndexList(const std::string& path){
 static std::string firstIndexOf(const FqRead& r){
     std::string nm(r.name,r.nameLen); int len=(int)nm.size(); if(len<5) return "";
     int end=len;
-    for(int i=len-3;i>=0;i--){ if(nm[i]=='+') end=i-1; if(nm[i]==':') return nm.substr(i+1,end-i-1); }
+    for(int i=len-3;i>=0;i--){ if(nm[i]=='+') end=i-1; if(nm[i]==':') return nm.substr(i+1,end-i); }
     return "";
 }
 static std::string lastIndexOf(const FqRead& r){
     std::string nm(r.name,r.nameLen); int len=(int)nm.size(); if(len<5) return "";
-    for(int i=len-3;i>=0;i--) if(nm[i]==':') return nm.substr(i+1);
+    for(int i=len-3;i>=0;i--) if(nm[i]==':'||nm[i]=='+') return nm.substr(i+1,len-i);
     return "";
 }
 static bool indexMatch(const std::vector<std::string>& list,const std::string& target,int th){
@@ -838,11 +860,13 @@ struct Stats {
 
 // ───────────────────────────── Per-worker result ─────────────────────────────
 struct FilterResult {
-    long passed=0, lowQual=0, tooManyN=0, tooShort=0, tooLong=0, adapterDimer=0, lowComplexity=0, corrected=0, filterByIndex=0;
+    long passed=0, lowQual=0, tooManyN=0, tooShort=0, tooLong=0, adapterDimer=0, lowComplexity=0, corrected=0, correctedReads=0, filterByIndex=0;
+    long polyXReads[4]={0,0,0,0}, polyXBases[4]={0,0,0,0};   // A,T,C,G
     void add(const FilterResult& o){
         passed+=o.passed; lowQual+=o.lowQual; tooManyN+=o.tooManyN;
         tooShort+=o.tooShort; tooLong+=o.tooLong; adapterDimer+=o.adapterDimer;
-        lowComplexity+=o.lowComplexity; corrected+=o.corrected; filterByIndex+=o.filterByIndex;
+        lowComplexity+=o.lowComplexity; corrected+=o.corrected; correctedReads+=o.correctedReads; filterByIndex+=o.filterByIndex;
+        for(int b=0;b<4;b++){ polyXReads[b]+=o.polyXReads[b]; polyXBases[b]+=o.polyXBases[b]; }
     }
 };
 
@@ -861,14 +885,17 @@ struct AdapterResult {
         for(size_t i=0;i+1<a.size();i++) if(a[i]!=a[i+1]) diff++;
         return diff < (int)(a.size()/2);
     }
-    void addTrimmed(const char* s,int len,int k){
-        if(len<=0) return;
+    // false when a new key was rejected by the guard; fastp's paired
+    // addAdapterTrimmed() then skips the mate as well
+    bool addTrimmed(const char* s,int len,int k){
+        if(len<=0) return true;
         std::string a(s,(size_t)len);
         auto& m=counts[k];
         auto it=m.find(a);
-        if(it!=m.end()){ it->second++; return; }
-        if(m.size()>20000 || (m.size()>5000 && lowComplexity(a))) return;
+        if(it!=m.end()){ it->second++; return true; }
+        if(m.size()>20000 || (m.size()>5000 && lowComplexity(a))) return false;
         m[a]=1;
+        return true;
     }
 };
 
@@ -1005,6 +1032,7 @@ struct Duplicate {
 struct Worker {
     Stats pre1, pre2, post1, post2;
     Stats post1d, post2d;   // delta: post = pre + delta (see PostGuard)
+    Stats mergedStats;      // merged / include_unmerged reads
     FilterResult fr;
     AdapterResult ar;
     std::vector<long> isize;          // index = insert size
@@ -1012,7 +1040,7 @@ struct Worker {
     std::string mergedBuf, overlappedBuf, unpairedBuf1, unpairedBuf2, failedBuf;
     std::string out1buf, out2buf;   // per-batch main output accumulation (for block gzip)
     int tid;
-    Worker(int t):tid(t){ isize.resize(512,0); }
+    Worker(int t):tid(t){ isize.resize(513,0); }   // 0..insertSizeMax, last bucket = unknown
 };
 
 // passFilter: mirror fastp's quality/length filters.
@@ -1037,9 +1065,9 @@ static int passFilter(const FqRead& r, const Config& cfg) {
         if(cfg.maxLength>0 && len > cfg.maxLength) return 17; // FAIL_TOO_LONG
     }
     if(cfg.lowComplexityFilter){
-        if(len<=1) return 18; // FAIL_COMPLEXITY
+        if(len<=1) return 24; // FAIL_COMPLEXITY (fastp)
         int diff=0; for(int i=0;i+1<len;i++) if(s[i]!=s[i+1]) diff++;
-        if((double)diff/(len-1) < cfg.complexityThreshold) return 18;
+        if((double)diff/(len-1) < cfg.complexityThreshold) return 24;
     }
     return 0;
 }
@@ -1101,7 +1129,7 @@ static bool trimAndCut(FqRead& r,int front,int tail,int& frontTrimmed,const Conf
 }
 
 // fastp PolyX::trimPolyX — detect and trim a poly-A/T/C/G tail.
-static void trimPolyX(FqRead& r,int compareReq){
+static void trimPolyX(FqRead& r,Worker& w,int compareReq){
     const int allowOne=8, maxMm=5;
     int rlen=r.seqLen, atcg[4]={0,0,0,0}, pos=0;
     for(pos=0;pos<rlen;pos++){
@@ -1119,6 +1147,7 @@ static void trimPolyX(FqRead& r,int compareReq){
         const char bc[4]={'A','T','C','G'}; char base=bc[poly];
         while(pos>=0 && r.seq[rlen-pos-1]!=base) pos--;
         r.resize(rlen-pos-1);
+        w.fr.polyXReads[poly]++;  w.fr.polyXBases[poly] += pos+1;
     }
 }
 
@@ -1143,23 +1172,26 @@ static void correctByOverlap(FqRead& r1,FqRead& r2,const OvResult& ov,Worker& w)
     char* s1=const_cast<char*>(r1.seq); char* s2=const_cast<char*>(r2.seq);
     char* q1=const_cast<char*>(r1.qual); char* q2=const_cast<char*>(r2.qual);
     const char GOOD='?' /*Q30*/, BAD='/' /*Q14*/;
+    int corrected=0; bool r1Corrected=false, r2Corrected=false;
     for(int i=0;i<ol;i++){
         int p1=start1+i, p2=start2-i;
         if(p1<0||p1>=r1.seqLen||p2<0||p2>=r2.seqLen) continue;
         char comp2=compBase(s1[p1]);   // R1's base, to write into R2
         char comp1=compBase(s2[p2]);   // R2's base, to write into R1
         if(s1[p1]!=comp1){
-            if(q1[p1]>=GOOD && q2[p2]<=BAD){ s2[p2]=comp2; q2[p2]=q1[p1]; w.fr.corrected++; }
-            else if(q2[p2]>=GOOD && q1[p1]<=BAD){ s1[p1]=comp1; q1[p1]=q2[p2]; w.fr.corrected++; }
+            if(q1[p1]>=GOOD && q2[p2]<=BAD){ s2[p2]=comp2; q2[p2]=q1[p1]; w.fr.corrected++; corrected++; r2Corrected=true; }
+            else if(q2[p2]>=GOOD && q1[p1]<=BAD){ s1[p1]=comp1; q1[p1]=q2[p2]; w.fr.corrected++; corrected++; r1Corrected=true; }
         }
     }
+    // fastp counts 2 when both reads were corrected, otherwise 1
+    if(corrected>0) w.fr.correctedReads += (r1Corrected && r2Corrected) ? 2 : 1;
 }
 
 // forward declaration (defined below)
-static void trimBySequence(FqRead& r, Worker& w, const std::string& adapter, int k);
+static bool trimBySequence(FqRead& r, Worker& w, const std::string& adapter, int k, int matchReq=4);
 
 // Load adapters from a FASTA file (cached) and try each in turn.
-static void trimByMultiFasta(FqRead& r, Worker& w, const std::string& path, int k){
+static bool trimByMultiFasta(FqRead& r, Worker& w, const std::string& path, int k){
     static std::map<std::string, std::vector<std::string> > cache;
     auto it=cache.find(path);
     if(it==cache.end()){
@@ -1176,7 +1208,12 @@ static void trimByMultiFasta(FqRead& r, Worker& w, const std::string& path, int 
         }
         it=cache.insert(std::make_pair(path,seqs)).first;
     }
-    for(const std::string& a : it->second) trimBySequence(r,w,a,k);
+    int matchReq = 4;                      // fastp grows it with the list size
+    if(it->second.size() > 16)  matchReq = 5;
+    if(it->second.size() > 256) matchReq = 6;
+    bool any=false;
+    for(const std::string& a : it->second) any |= trimBySequence(r,w,a,k,matchReq);
+    return any;
 }
 
 // Process one pair. Returns true if the pair passed the filter.
@@ -1257,19 +1294,22 @@ static bool processPair(FqRead& a, FqRead& b, bool isizeOwner,
     // fastp order: fixed trim + quality cut, polyG, overlap/adapter, polyX, maxLen
     int ft1=0, ft2=0;
     bool ok1,ok2;
+    const char* oseq1=r1.seq; int olen1=r1.seqLen; const char* oqual1=r1.qual; int oqlen1=r1.qualLen;
+    const char* oseq2=r2.seq; int olen2=r2.seqLen; const char* oqual2=r2.qual; int oqlen2=r2.qualLen;
     { PhT _t(PH_TRIM);
       ok1=trimAndCut(r1,cfg.trimFront1,cfg.trimTail1,ft1,cfg);
       ok2=trimAndCut(r2,cfg.trimFront2,cfg.trimTail2,ft2,cfg); }
-    if(!ok1 || !ok2){
-        w.fr.tooShort++;
-        return false;
-    }
+    // an emptied read stands in for fastp's NULL: the pair then skips every
+    // trimming / overlap block and goes straight to the filters
+    const bool both = ok1 && ok2;
+    if(!ok1){ r1.seqLen=0; r1.qualLen=0; }
+    if(!ok2){ r2.seqLen=0; r2.qualLen=0; }
 
-    if(cfg.polyGEnabled){ trimPolyG(r1,w,cfg.polyGMinLen); trimPolyG(r2,w,cfg.polyGMinLen); }
+    if(both && cfg.polyGEnabled){ trimPolyG(r1,w,cfg.polyGMinLen); trimPolyG(r2,w,cfg.polyGMinLen); }
 
     // overlap analysis + adapter trim (PE, default enabled)
     OvResult ov={false,0,0,0}, ovA={false,0,0,0};
-    if(cfg.adapterEnabled || isizeOwner || cfg.correctionEnabled){
+    if(both && (cfg.adapterEnabled || isizeOwner || cfg.correctionEnabled)){
         char rc[512];
         { PhT _t(PH_REVCOMP); revcomp(r2.seq,rc,r2.seqLen); }
         { PhT _t(PH_OVERLAP);
@@ -1280,103 +1320,170 @@ static bool processPair(FqRead& a, FqRead& b, bool isizeOwner,
                                 cfg.overlapDiffLimit,cfg.overlapRequire,cfg.overlapDiffPercent)
             : ov; }
     }
-    if(cfg.correctionEnabled) correctByOverlap(r1,r2,ov,w);
+    if(both && isizeOwner){
+        int isize = cfg.insertSizeMax;               // fastp: non-overlapping -> insertSizeMax
+        if(ov.ov){
+            if(ov.offset>0) isize=r1.seqLen+r2.seqLen-ov.ovlen+ft1+ft2;
+            else            isize=ov.ovlen+ft1+ft2;
+        }
+        if(isize>cfg.insertSizeMax) isize=cfg.insertSizeMax;
+        if(isize<0) isize=0;
+        if(isize<(int)w.isize.size()) w.isize[isize]++;
+    }
+    if(both && cfg.correctionEnabled) correctByOverlap(r1,r2,ov,w);
 
     bool ovTrimmed=false;
-    if(ovA.ov && ovA.offset<0){
+    if(both && cfg.adapterEnabled && ovA.ov && ovA.offset<0){
         ovTrimmed=true;
         int len1=std::min((int)r1.seqLen, ovA.ovlen+ft2);
         int len2=std::min((int)r2.seqLen, ovA.ovlen+ft1);
-        w.ar.trimmedReads+=2;
         w.ar.trimmedBases += (r1.seqLen-len1)+(r2.seqLen-len2);
-        w.ar.addTrimmed(r1.seq+len1, r1.seqLen-len1, 0);
-        w.ar.addTrimmed(r2.seq+len2, r2.seqLen-len2, 1);
+        if(w.ar.addTrimmed(r1.seq+len1, r1.seqLen-len1, 0))
+            w.ar.addTrimmed(r2.seq+len2, r2.seqLen-len2, 1);
         r1.resize(len1); r2.resize(len2);
     }
 
-    // PE adapter-sequence fallback when overlap did not trim
-    if(cfg.adapterEnabled && !ovTrimmed){
+    // fastp: sequence fallback only when the overlap did not trim; the FASTA
+    // list is tried either way. trimmed1/trimmed2 feed the adapter-dimer test.
+    bool trimmed1=ovTrimmed, trimmed2=ovTrimmed;
+    if(both && cfg.adapterEnabled){
         PhT _t(PH_ADAPTER);
-        if(!cfg.adapterSeq1.empty() && cfg.adapterSeq1!="auto") trimBySequence(r1,w,cfg.adapterSeq1,0);
-        if(!cfg.adapterSeq2.empty() && cfg.adapterSeq2!="auto") trimBySequence(r2,w,cfg.adapterSeq2,1);
+        if(!ovTrimmed){
+            if(!cfg.adapterSeq1.empty() && cfg.adapterSeq1!="auto") trimmed1 = trimBySequence(r1,w,cfg.adapterSeq1,0);
+            if(!cfg.adapterSeq2.empty() && cfg.adapterSeq2!="auto") trimmed2 = trimBySequence(r2,w,cfg.adapterSeq2,1);
+        }
         if(!cfg.adapterFasta.empty()){
-            trimByMultiFasta(r1,w,cfg.adapterFasta,0);
-            trimByMultiFasta(r2,w,cfg.adapterFasta,1);
+            trimmed1 |= trimByMultiFasta(r1,w,cfg.adapterFasta,0);
+            trimmed2 |= trimByMultiFasta(r2,w,cfg.adapterFasta,1);
         }
     }
+    if(trimmed1) w.ar.trimmedReads++;
+    if(trimmed2) w.ar.trimmedReads++;
 
-    if(!cfg.overlappedOut.empty()){
+    if(both && !cfg.overlappedOut.empty()){
         // fastp: recompute overlap with diffPercentLimit=0 for overlapped_out
         char rc3[512]; revcomp(r2.seq,rc3,r2.seqLen);
         OvResult ovStrict=overlapAnalyze(r1.seq,r1.seqLen,rc3,r2.seqLen,
                                          cfg.overlapDiffLimit,cfg.overlapRequire,0.0);
         if(ovStrict.ov){
+        // fastp builds the record as string(seq.substr(max(0,offset)), overlap_len),
+        // i.e. the two-argument form substr(str, pos): the tail of the tail, which
+        // is empty whenever the overlap covers the rest of the read.
         int st=std::max(0,ovStrict.offset);
-        int ln = (st < r1.seqLen) ? ovStrict.ovlen : 0;
-        if(ln>0){
-            std::string h(r1.name,r1.nameLen);
-            w.overlappedBuf += h; w.overlappedBuf.push_back('\n');
-            w.overlappedBuf.append(r1.seq+st,ln); w.overlappedBuf.push_back('\n');
-            w.overlappedBuf += "+\n";
-            w.overlappedBuf.append(r1.qual+st,ln); w.overlappedBuf.push_back('\n');
-        }
+        int avail=std::max(0, r1.seqLen-st);
+        int ln = std::max(0, avail-ovStrict.ovlen);
+        w.overlappedBuf.append(r1.name,r1.nameLen); w.overlappedBuf.push_back('\n');
+        w.overlappedBuf.append(r1.seq+st+ovStrict.ovlen,ln); w.overlappedBuf.push_back('\n');
+        w.overlappedBuf += "+\n";
+        w.overlappedBuf.append(r1.qual+st+ovStrict.ovlen,ln); w.overlappedBuf.push_back('\n');
         }
     }
-    if(isizeOwner){
-        if(ov.ov){
-            int isize;
-            if(ov.offset>0) isize=r1.seqLen+r2.seqLen-ov.ovlen+ft1+ft2;
-            else isize=ov.ovlen+ft1+ft2;
-            if(isize>cfg.insertSizeMax) isize=cfg.insertSizeMax;
-            if(isize>=0 && isize<(int)w.isize.size()) w.isize[isize]++;
-            else w.isizeUnknown++;
-        } else w.isizeUnknown++;
-    }
+    bool isDimer = (trimmed1||trimmed2) && r1.seqLen<=cfg.dimerMaxLen && r2.seqLen<=cfg.dimerMaxLen;
+    if(both && cfg.polyXEnabled){ trimPolyX(r1,w,cfg.polyXMinLen); trimPolyX(r2,w,cfg.polyXMinLen); }
+    if(both && cfg.maxLen1>0 && cfg.maxLen1<r1.seqLen) r1.resize(cfg.maxLen1);
+    if(both && cfg.maxLen2>0 && cfg.maxLen2<r2.seqLen) r2.resize(cfg.maxLen2);
 
-    bool isDimer = ovTrimmed && r1.seqLen<=cfg.dimerMaxLen && r2.seqLen<=cfg.dimerMaxLen;
-    if(cfg.polyXEnabled){ trimPolyX(r1,cfg.polyXMinLen); trimPolyX(r2,cfg.polyXMinLen); }
-    if(cfg.maxLen1>0 && cfg.maxLen1<r1.seqLen) r1.resize(cfg.maxLen1);
-    if(cfg.maxLen2>0 && cfg.maxLen2<r2.seqLen) r2.resize(cfg.maxLen2);
-
-    if(cfg.mergeEnabled){
+    if(both && cfg.mergeEnabled){
         // fastp recomputes overlap on the post-trim reads for merging
         char rc2[512]; revcomp(r2.seq,rc2,r2.seqLen);
         ov=overlapAnalyze(r1.seq,r1.seqLen,rc2,r2.seqLen,
                           cfg.overlapDiffLimit,cfg.overlapRequire,cfg.overlapDiffPercent);
     }
-    if(cfg.mergeEnabled && ov.ov){
+    if(both && cfg.mergeEnabled && ov.ov){
         mergePair(r1,r2,ov);
         int fm=passFilter(r1,cfg);
-        if(fm==0){ w.fr.passed++; pg.in1=true; return true; }
+        switch(fm){
+            case 0:  w.fr.passed+=2; break;
+            case 20: w.fr.lowQual+=2; break;
+            case 12: w.fr.tooManyN+=2; break;
+            case 16: w.fr.tooShort+=2; break;
+            case 17: w.fr.tooLong+=2; break;
+            case 24: w.fr.lowComplexity+=2; break;
+            case 28: w.fr.adapterDimer+=2; break;
+        }
+        if(fm==0){ w.mergedStats.statRead(r1); return true; }
         return false;
     }
-    if(cfg.mergeEnabled && cfg.includeUnmerged && !ov.ov){
+    if(both && cfg.mergeEnabled && cfg.includeUnmerged && !ov.ov){
         int fa=passFilter(r1,cfg), fb=passFilter(r2,cfg);
-        if(fa==0){ std::string s; r1.appendToString(s); w.mergedBuf+=s; w.fr.passed++; pg.in1=true; r1.written=true; }
-        if(fb==0){ std::string s; r2.appendToString(s); w.mergedBuf+=s; w.fr.passed++; pg.in2=true; r2.written=true; }
+        if(isDimer){ fa=28; fb=28; }
+        auto countRead=[&](int code){
+            switch(code){
+                case 0:  w.fr.passed++; break;
+                case 20: w.fr.lowQual++; break;
+                case 12: w.fr.tooManyN++; break;
+                case 16: w.fr.tooShort++; break;
+                case 17: w.fr.tooLong++; break;
+                case 24: w.fr.lowComplexity++; break;
+                case 28: w.fr.adapterDimer++; break;
+            }
+        };
+        countRead(fa); countRead(fb);
+        bool keep = !(dedupOut && cfg.dedup);
+        if(fa==0 && keep){ r1.appendToString(w.mergedBuf); w.mergedStats.statRead(r1); r1.written=true; }
+        if(fb==0 && keep){ r2.appendToString(w.mergedBuf); w.mergedStats.statRead(r2); r2.written=true; }
         return false;
     }
 
     int f1,f2;
     { PhT _t(PH_FILTER); f1=passFilter(r1,cfg); f2=passFilter(r2,cfg); }
+    if(isDimer){ f1=28; f2=28; }   // fastp overrides both results with FAIL_ADAPTER_DIMER
     int result=std::max(f1,f2);
-    if(isDimer) result=19; // FAIL_ADAPTER_DIMER
     if(result!=0){
-        if(f1==20||f2==20) w.fr.lowQual++;
-        else if(f1==12||f2==12) w.fr.tooManyN++;
-        else if(f1==16||f2==16) w.fr.tooShort++;
-        else if(f1==17||f2==17) w.fr.tooLong++;
-        else if(f1==18||f2==18) w.fr.lowComplexity++;
-        else if(f1==19||f2==19) w.fr.adapterDimer++;
-        if(f1==0) r1.appendToString(w.unpairedBuf1);
-        if(f2==0) r2.appendToString(w.unpairedBuf2);
-        if(f1!=0){ std::string s; r1.appendToString(s); w.failedBuf+=s; }
-        if(f2!=0){ std::string s; r2.appendToString(s); w.failedBuf+=s; }
+        switch(result){
+            case 20: w.fr.lowQual+=2; break;
+            case 12: w.fr.tooManyN+=2; break;
+            case 16: w.fr.tooShort+=2; break;
+            case 17: w.fr.tooLong+=2; break;
+            case 24: w.fr.lowComplexity+=2; break;
+            case 28: w.fr.adapterDimer+=2; break;
+        }
+        // fastp: a passing read goes to the unpaired output when one is
+        // configured, otherwise to failed_out tagged paired_read_is_failing;
+        // a failing read always goes to failed_out with its own reason.
+        // fastp routes on the individual results and has no branch for "both
+        // failed": such pairs produce no failed_out and no unpaired output.
+        if(!(dedupOut && cfg.dedup)){
+            bool hasFailed = !cfg.failedOut.empty();
+            bool hasU1 = !cfg.unpaired1.empty(), hasU2 = !cfg.unpaired2.empty();
+            // fastp writes or1/or2, which for an emptied read is still the
+            // pre-trim record
+            auto emit=[&](const FqRead& r,bool ok,const char* seq,int slen,
+                          const char* qual,int qlen,const char* tag){
+                if(ok){ r.appendToStringWithTag(w.failedBuf,tag); return; }
+                w.failedBuf.append(r.name,r.nameLen); w.failedBuf.push_back(' ');
+                w.failedBuf.append(tag,strlen(tag)); w.failedBuf.push_back('\n');
+                w.failedBuf.append(seq,slen); w.failedBuf.push_back('\n');
+                w.failedBuf.append("+\n",2);
+                w.failedBuf.append(qual,qlen); w.failedBuf.push_back('\n');
+            };
+            if(f1==0){                       // r1 passes, r2 fails
+                if(hasU1){
+                    r1.appendToString(w.unpairedBuf1);
+                    if(hasFailed) emit(r2,ok2,oseq2,olen2,oqual2,oqlen2,kFailedType(f2));
+                } else if(hasFailed){
+                    emit(r1,ok1,oseq1,olen1,oqual1,oqlen1,"paired_read_is_failing");
+                    emit(r2,ok2,oseq2,olen2,oqual2,oqlen2,kFailedType(f2));
+                }
+            } else if(f2==0){                // r2 passes, r1 fails
+                if(hasU2){
+                    r2.appendToString(w.unpairedBuf2);
+                    if(hasFailed) emit(r1,ok1,oseq1,olen1,oqual1,oqlen1,kFailedType(f1));
+                } else if(hasU1){            // fastp sends it to the left unpaired file
+                    r2.appendToString(w.unpairedBuf1);
+                    if(hasFailed) emit(r1,ok1,oseq1,olen1,oqual1,oqlen1,kFailedType(f1));
+                } else if(hasFailed){
+                    emit(r1,ok1,oseq1,olen1,oqual1,oqlen1,kFailedType(f1));
+                    emit(r2,ok2,oseq2,olen2,oqual2,oqlen2,"paired_read_is_failing");
+                }
+            }
+        }
         return false;
     }
-    w.fr.passed++;
+    w.fr.passed+=2;
     if(dedupOut && cfg.dedup) return false;
-    pg.in1=true; pg.in2=true;
+    // fastp does not post-stat the normal path when merging
+    if(!cfg.mergeEnabled){ pg.in1=true; pg.in2=true; }
     return true;
 }
 
@@ -1403,44 +1510,43 @@ static bool matchWithOneInsertion(const char* ins,const char* norm,int cmplen,in
 
 // SE: trim a known adapter sequence from the 3' end (fastp trimBySequence,
 // hamming-only path; the one-gap path is omitted as it is rare).
-static void trimBySequence(FqRead& r, Worker& w, const std::string& adapter, int k){
+static bool trimBySequence(FqRead& r, Worker& w, const std::string& adapter, int k, int matchReq){
     const int alen=(int)adapter.size(), rlen=r.seqLen;
-    if(alen<4 || rlen<=4) return;
+    if(alen<matchReq) return false;
     const char* ad=adapter.data(); const char* rd=r.seq;
-    int start = alen>=16 ? -4 : (alen>=12 ? -3 : (alen>=8 ? -2 : 0));
     int pos=0; bool found=false;
-    for(pos=start; pos<rlen-4; pos++){
-        int so=std::max(0,-pos);
-        int cmplen=std::min(rlen-pos,alen)-so;
+    int start = alen>=16 ? -4 : (alen>=12 ? -3 : (alen>=8 ? -2 : 0));
+    // exact match with hamming distance; a negative start covers the skipped
+    // first A of an A-tailed adapter dimer
+    for(pos=start; pos<rlen-matchReq; pos++){
+        int cmplen=std::min(rlen-pos,alen);
         int allowed=cmplen/8;
-        if(cmplen<=0) continue;
-        int mm=mmBounded(ad+so, rd+so+pos, cmplen, allowed);
+        int so=std::max(0,-pos);
+        int mm=mmBounded(ad+so, rd+so+pos, cmplen-so, allowed);
         if(mm<=allowed){ found=true; break; }
     }
-    if(!found){
-        for(pos=0; pos<rlen-5; pos++){
+    if(!found){                              // one insertion in the read
+        for(pos=0; pos<rlen-matchReq-1; pos++){
             int cmplen=std::min(rlen-pos-1,alen);
             int allowed=cmplen/8-1;
-            if(cmplen<=0||allowed<0) continue;
             if(matchWithOneInsertion(rd,ad,cmplen,allowed)){ found=true; break; }
         }
     }
-    if(!found){
-        for(pos=0; pos<rlen-4; pos++){
+    if(!found){                              // one deletion in the read
+        for(pos=0; pos<rlen-matchReq; pos++){
             int cmplen=std::min(rlen-pos,alen-1);
             int allowed=cmplen/8-1;
-            if(cmplen<=0||allowed<0) continue;
             if(matchWithOneInsertion(ad,rd,cmplen,allowed)){ found=true; break; }
         }
     }
     if(found){
         std::string ta = pos<0 ? adapter.substr(0,alen+pos) : std::string(rd+pos, rlen-pos);
         int newlen = pos<0 ? 0 : pos;
-        w.ar.trimmedReads += 1;
         w.ar.trimmedBases += (int)ta.size();
         w.ar.addTrimmed(ta.data(),(int)ta.size(),k);
         r.resize(newlen);
     }
+    return found;
 }
 
 // SE processing: stats, optional polyG/adapter trim, filter, post-stats.
@@ -1449,13 +1555,19 @@ static bool processSingle(FqRead& r, Worker& w, const Config& cfg, const std::st
     PostGuard1 pg(w,r,!cfg.overrepEnabled && !cfg.correctionEnabled);
     bool dedupOut = dup && dup->checkRead(r);
     if(cfg.polyGEnabled) trimPolyG(r,w,cfg.polyGMinLen);
-    if(!adapter.empty()) trimBySequence(r,w,adapter,0);
+    bool adapterTrimmed=false;
+    if(!adapter.empty()) adapterTrimmed = trimBySequence(r,w,adapter,0);
+    if(adapterTrimmed) w.ar.trimmedReads++;
     int f=passFilter(r,cfg);
     if(f!=0){
-        if(f==20) w.fr.lowQual++;
-        else if(f==12) w.fr.tooManyN++;
-        else if(f==16) w.fr.tooShort++;
-        else if(f==17) w.fr.tooLong++;
+        switch(f){
+            case 20: w.fr.lowQual++; break;
+            case 12: w.fr.tooManyN++; break;
+            case 16: w.fr.tooShort++; break;
+            case 17: w.fr.tooLong++; break;
+            case 24: w.fr.lowComplexity++; break;
+        }
+        if(!cfg.failedOut.empty()) r.appendToStringWithTag(w.failedBuf,kFailedType(f));
         return false;
     }
     w.fr.passed++;
@@ -1584,7 +1696,12 @@ static void fixMgiName(FqRead& r){
 }
 // phred64 -> phred33 quality conversion
 static void phred64To33(FqRead& r){
-    for(int i=0;i<r.qualLen;i++) const_cast<char*>(r.qual)[i] -= 31;
+    // fastp: max(33, q - (64-33))
+    for(int i=0;i<r.qualLen;i++){
+        char* q=const_cast<char*>(r.qual)+i;
+        int v=(int)(unsigned char)*q - 31;
+        *q=(char)(v<33?33:v);
+    }
 }
 
 // ───────────────────────────── Triple-buffer pipeline ─────────────────────────────
@@ -1623,8 +1740,10 @@ struct OutSink {
     static bool isGz(const std::string& p){
         return p.size()>=3 && p.compare(p.size()-3,3,".gz")==0;
     }
-    void open(const std::string& path,int workers,int lvl,bool toStdout=false,bool isal=true){
-        level=lvl; useIsal=isal;
+    std::string path;
+    bool wrote=false;
+    void open(const std::string& p,int workers,int lvl,bool toStdout=false,bool isal=true){
+        path=p; level=lvl; useIsal=isal;
         if(toStdout){ f=stdout; gz=false; return; }
         if(path.empty()) return;
         gz=isGz(path);
@@ -1698,10 +1817,11 @@ struct OutSink {
     }
     // flush: single writer writes in seq order (no lock needed)
     void flush(const std::string& data){
-        if(f && !data.empty()) fwrite(data.data(),1,data.size(),f);
+        if(f && !data.empty()){ fwrite(data.data(),1,data.size(),f); wrote=true; }
     }
     void close(){
-        if(f && f!=stdout) fclose(f);
+        // fastp never creates an output file that stays empty
+        if(f && f!=stdout){ fclose(f); if(!wrote && !path.empty()) remove(path.c_str()); }
         f=nullptr;
         for(auto* c:comp) if(c) libdeflate_free_compressor(c);
         comp.clear(); cbuf.clear(); lbuf.clear();
@@ -1917,6 +2037,8 @@ struct Pipeline {
               addT(g_scanT,now()-t);
             }
             size_t np=seMode ? f1.recs.size() : std::min(f1.recs.size(),f2.recs.size());
+            if(cfg.readsToProcess>0 && produced+(long)np > cfg.readsToProcess)
+                np=(size_t)std::max(0L, cfg.readsToProcess-produced);
             b.r1.resize(np); b.r2.resize(seMode?0:np);
             { double t=now();
               for(size_t i=0;i<np;i++){
@@ -1972,8 +2094,11 @@ struct Pipeline {
                 std::unique_lock<std::mutex> l(mtx);
                 cvWorker.wait(l,[&]{ if(stop.load()) return true; for(int i=0;i<NB;i++) if(state[i]==2) return true; return false; });
                 addT(g_waitT,now()-tw);
-                bool any=false;
-                for(int i=0;i<NB;i++) if(state[i]==2){idx=i;any=true;break;}
+                bool any=false; long bestSeq=0;
+                for(int i=0;i<NB;i++)
+                    if(state[i]==2 && (!any || batches[i].seqno<bestSeq)){
+                        idx=i; bestSeq=batches[i].seqno; any=true;
+                    }
                 if(!any && stop.load()) break;
                 state[idx]=1; // consuming (reuse FILLING marker)
             }
@@ -1995,7 +2120,7 @@ struct Pipeline {
                 }
             } else {
                 for(int i=0;i<n;i++){
-                    bool pass=processPair(b.r1[i],b.r2[i], true, w, cfg, dup);
+                    bool pass=processPair(b.r1[i],b.r2[i], tid==0, w, cfg, dup);
                     if(pass){
                         if(b.r1[i].written){ /* already routed to merged out */ }
                         else if(cfg.mergeEnabled && (b.r1[i].merged || cfg.includeUnmerged)){
@@ -2049,9 +2174,9 @@ struct Pipeline {
 // ───────────────────────────── Report ─────────────────────────────
 static void writeReport(const Pipeline& p, const Config& cfg){
     const bool se = p.seMode;
-    Stats pre1,pre2,post1,post2;
+    Stats pre1,pre2,post1,post2,merged;
     FilterResult fr; AdapterResult ar;
-    std::vector<long> isize(512,0); long isizeUnknown=0;
+    std::vector<long> isize(513,0); long isizeUnknown=0;
     // delta mode: workers accumulate only the pre->post difference, so
     // post = pre + delta. Must match the gate in processPair/processSingle.
     const bool useDelta = !cfg.overrepEnabled && !cfg.correctionEnabled;
@@ -2059,7 +2184,7 @@ static void writeReport(const Pipeline& p, const Config& cfg){
         pre1.add(w->pre1); pre2.add(w->pre2);
         if(useDelta){ post1.add(w->post1d); post2.add(w->post2d); }
         else        { post1.add(w->post1);  post2.add(w->post2);  }
-        fr.add(w->fr); ar.add(w->ar);
+        fr.add(w->fr); ar.add(w->ar); merged.add(w->mergedStats);
         for(size_t i=0;i<isize.size();i++) isize[i]+=w->isize[i];
         isizeUnknown+=w->isizeUnknown;
     }
@@ -2071,10 +2196,10 @@ static void writeReport(const Pipeline& p, const Config& cfg){
     if(!j){ fprintf(stderr,"cannot write json\n"); return; }
 
     // insert size peak = argmax over histogram
-    int nw=(int)p.workers.size(); if(nw<1)nw=1;
-    for(size_t i=0;i<isize.size();i++) isize[i]=(long)(isize[i]/nw);
-    isizeUnknown=isizeUnknown/nw;
-    int peak=0; for(size_t i=1;i<isize.size();i++) if(isize[i]>isize[peak]) peak=(int)i;
+    const int iszMax = cfg.insertSizeMax;
+    isizeUnknown = isize[iszMax];
+    int peak=0;
+    for(int i=0;i<iszMax;i++) if(isize[i]>isize[peak]) peak=i;
 
     fprintf(j,"{\n");
     fprintf(j,"  \"summary\": {\n");
@@ -2096,9 +2221,12 @@ static void writeReport(const Pipeline& p, const Config& cfg){
     if(!se) fprintf(j,"      \"read2_mean_length\": %ld,\n", pre2.reads?pre2.lengthSum/pre2.reads:0);
     fprintf(j,"      \"gc_content\": %.6f\n", rate(se?pre1.gc:(pre1.gc+pre2.gc),befBases));
     fprintf(j,"    },\n");
-    // after filtering
-    long aftReads=post1.reads*(se?1:2), aftBases=se?post1.bases:(post1.bases+post2.bases);
-    long aftQ20=se?post1.q20b:(post1.q20b+post2.q20b), aftQ30=se?post1.q30b:(post1.q30b+post2.q30b), aftQ40=se?post1.q40b:(post1.q40b+post2.q40b);
+    // after filtering (fastp sums postStats1 + postStats2; in merge mode
+    // postStats1 also holds the merged reads)
+    Stats mp1; mp1.add(post1); mp1.add(merged);   // Stats owns raw arrays: never copy it
+    mp1.summarize();                              // bases/q20/q30/gc are derived
+    long aftReads=mp1.reads+(se?0:post2.reads), aftBases=mp1.bases+(se?0:post2.bases);
+    long aftQ20=mp1.q20b+(se?0:post2.q20b), aftQ30=mp1.q30b+(se?0:post2.q30b), aftQ40=mp1.q40b+(se?0:post2.q40b);
     fprintf(j,"    \"after_filtering\": {\n");
     fprintf(j,"      \"total_reads\": %ld,\n", aftReads);
     fprintf(j,"      \"total_bases\": %ld,\n", aftBases);
@@ -2106,20 +2234,26 @@ static void writeReport(const Pipeline& p, const Config& cfg){
     fprintf(j,"      \"q30_bases\": %ld,\n", aftQ30);
     fprintf(j,"      \"q20_rate\": %.6f,\n", rate(aftQ20,aftBases));
     fprintf(j,"      \"q30_rate\": %.6f,\n", rate(aftQ30,aftBases));
-    fprintf(j,"      \"read1_mean_length\": %ld,\n", post1.reads?post1.lengthSum/post1.reads:0);
-    if(!se) fprintf(j,"      \"read2_mean_length\": %ld,\n", post2.reads?post2.lengthSum/post2.reads:0);
-    fprintf(j,"      \"gc_content\": %.6f\n", rate(se?post1.gc:(post1.gc+post2.gc),aftBases));
+    fprintf(j,"      \"read1_mean_length\": %ld,\n", mp1.reads?mp1.lengthSum/mp1.reads:0);
+    if(!se && !cfg.mergeEnabled) fprintf(j,"      \"read2_mean_length\": %ld,\n", post2.reads?post2.lengthSum/post2.reads:0);
+    fprintf(j,"      \"gc_content\": %.6f\n", rate(mp1.gc+(se?0:post2.gc),aftBases));
     fprintf(j,"    }\n");
     fprintf(j,"  },\n");
     // filtering result
     fprintf(j,"  \"filtering_result\": {\n");
-    long fm = se?1:2;
-    fprintf(j,"    \"passed_filter_reads\": %ld,\n", fr.passed*fm);
-    fprintf(j,"    \"low_quality_reads\": %ld,\n", fr.lowQual*fm);
-    fprintf(j,"    \"too_many_N_reads\": %ld,\n", fr.tooManyN*fm);
-    fprintf(j,"    \"adapter_dimer_reads\": %ld,\n", fr.adapterDimer);
-    fprintf(j,"    \"too_short_reads\": %ld,\n", fr.tooShort*fm);
-    fprintf(j,"    \"too_long_reads\": %ld\n", fr.tooLong*fm);
+    fprintf(j,"    \"passed_filter_reads\": %ld,\n", fr.passed);
+    if(cfg.correctionEnabled){
+        fprintf(j,"    \"corrected_reads\": %ld,\n", fr.correctedReads);
+        fprintf(j,"    \"corrected_bases\": %ld,\n", fr.corrected);
+    }
+    fprintf(j,"    \"low_quality_reads\": %ld,\n", fr.lowQual);
+    fprintf(j,"    \"too_many_N_reads\": %ld,\n", fr.tooManyN);
+    if(cfg.lowComplexityFilter)
+        fprintf(j,"    \"low_complexity_reads\": %ld,\n", fr.lowComplexity);
+    if(cfg.adapterEnabled)
+        fprintf(j,"    \"adapter_dimer_reads\": %ld,\n", fr.adapterDimer);
+    fprintf(j,"    \"too_short_reads\": %ld,\n", fr.tooShort);
+    fprintf(j,"    \"too_long_reads\": %ld\n", fr.tooLong);
     fprintf(j,"  },\n");
     // duplication rate
     if(p.dup){
@@ -2133,39 +2267,56 @@ static void writeReport(const Pipeline& p, const Config& cfg){
       fprintf(j,"    \"peak\": %d,\n", peak);
       fprintf(j,"    \"unknown\": %ld,\n", isizeUnknown);
       fprintf(j,"    \"histogram\": [");
-      for(size_t i=0;i<isize.size();i++) fprintf(j,"%s%ld", i?",":"", isize[i]);
+      for(int i=0;i<iszMax;i++) fprintf(j,"%s%ld", i?",":"", isize[i]);
       fprintf(j,"]\n  },\n");
     }
     // adapter cutting
-    fprintf(j,"  \"adapter_cutting\": {\n");
-    fprintf(j,"    \"adapter_trimmed_reads\": %ld,\n", ar.trimmedReads);
-    fprintf(j,"    \"adapter_trimmed_bases\": %ld,\n", ar.trimmedBases);
-    fprintf(j,"    \"read1_adapter_sequence\": \"%s\",\n",
-            (se?p.adapterSeq:cfg.adapterSeq1)=="auto"?"unspecified":(se?p.adapterSeq:cfg.adapterSeq1).c_str());
-    if(!se) fprintf(j,"    \"read2_adapter_sequence\": \"%s\",\n",
-            cfg.adapterSeq2=="auto"?"unspecified":cfg.adapterSeq2.c_str());
-    for(int k=0;k<(se?1:2);k++){
-        fprintf(j,"    \"read%d_adapter_counts\": {",k+1);
-        // fastp's classcomp orders by adapter length, then lexicographically;
-        // entries below 1% of total are aggregated into "others".
-        std::vector<std::pair<std::string,long> > v(ar.counts[k].begin(),ar.counts[k].end());
-        std::sort(v.begin(),v.end(),[](const std::pair<std::string,long>& a,
-                                      const std::pair<std::string,long>& b){
-            if(a.first.size()!=b.first.size()) return a.first.size()<b.first.size();
-            return a.first<b.first;
-        });
-        long total=0; for(auto& kv:v) total+=kv.second;
-        bool first=true; long reported=0;
-        for(auto& kv:v){
-            if(kv.second/(double)total < 0.01) continue;
-            fprintf(j,"%s\"%s\": %ld", first?"":", ", kv.first.c_str(), kv.second);
-            first=false; reported+=kv.second;
-        }
-        if(total-reported>0)
-            fprintf(j,"%s\"others\": %ld", first?"":", ", total-reported);
-        fprintf(j,"}%s\n",k==0 && !se ? ",":"");
+    if(cfg.adapterEnabled){
+      fprintf(j,"  \"adapter_cutting\": {\n");
+      fprintf(j,"    \"adapter_trimmed_reads\": %ld,\n", ar.trimmedReads);
+      fprintf(j,"    \"adapter_trimmed_bases\": %ld,\n", ar.trimmedBases);
+      fprintf(j,"    \"read1_adapter_sequence\": \"%s\",\n",
+              (se?p.adapterSeq:cfg.adapterSeq1)=="auto"?"unspecified":(se?p.adapterSeq:cfg.adapterSeq1).c_str());
+      if(!se) fprintf(j,"    \"read2_adapter_sequence\": \"%s\",\n",
+              cfg.adapterSeq2=="auto"?"unspecified":cfg.adapterSeq2.c_str());
+      for(int k=0;k<(se?1:2);k++){
+          fprintf(j,"    \"read%d_adapter_counts\": {",k+1);
+          // fastp's classcomp orders by adapter length, then lexicographically;
+          // entries below 1% of total are aggregated into "others".
+          std::vector<std::pair<std::string,long> > v(ar.counts[k].begin(),ar.counts[k].end());
+          std::sort(v.begin(),v.end(),[](const std::pair<std::string,long>& a,
+                                        const std::pair<std::string,long>& b){
+              if(a.first.size()!=b.first.size()) return a.first.size()<b.first.size();
+              return a.first<b.first;
+          });
+          long total=0; for(auto& kv:v) total+=kv.second;
+          bool first=true; long reported=0;
+          for(auto& kv:v){
+              if(kv.second/(double)total < 0.01) continue;
+              fprintf(j,"%s\"%s\": %ld", first?"":", ", kv.first.c_str(), kv.second);
+              first=false; reported+=kv.second;
+          }
+          if(total-reported>0)
+              fprintf(j,"%s\"others\": %ld", first?"":", ", total-reported);
+          fprintf(j,"}%s\n",k==0 && !se ? ",":"");
+      }
+      fprintf(j,"  },\n");
     }
-    fprintf(j,"  },\n");
+
+    // polyx trimming (fastp writes it only when polyX trimming is on)
+    if(cfg.polyXEnabled){
+        long tr=0,tb=0; for(int b=0;b<4;b++){ tr+=fr.polyXReads[b]; tb+=fr.polyXBases[b]; }
+        static const char* kB[4]={"A","T","C","G"};
+        fprintf(j,"  \"polyx_trimming\": {\n");
+        fprintf(j,"    \"total_polyx_trimmed_reads\": %ld,\n", tr);
+        fprintf(j,"    \"polyx_trimmed_reads\":{");
+        for(int b=0;b<4;b++) fprintf(j,"%s\"%s\": %ld", b?", ":"", kB[b], fr.polyXReads[b]);
+        fprintf(j,"},\n");
+        fprintf(j,"    \"total_polyx_trimmed_bases\": %ld,\n", tb);
+        fprintf(j,"    \"polyx_trimmed_bases\":{");
+        for(int b=0;b<4;b++) fprintf(j,"%s\"%s\": %ld", b?", ":"", kB[b], fr.polyXBases[b]);
+        fprintf(j,"}\n  },\n");
+    }
 
     // Per-read-end detail sections (quality/content curves + kmer counts),
     // matching fastp's read1/read2 before/after filtering blocks.
@@ -2252,8 +2403,8 @@ static void writeReport(const Pipeline& p, const Config& cfg){
     };
     writeDetail("read1_before_filtering",pre1); fprintf(j,",\n");
     if(!se){ writeDetail("read2_before_filtering",pre2); fprintf(j,",\n"); }
-    writeDetail("read1_after_filtering",post1); fprintf(j,",\n");
-    if(!se){ writeDetail("read2_after_filtering",post2); fprintf(j,",\n"); }
+    writeDetail(cfg.mergeEnabled?"merged_and_filtered":"read1_after_filtering",mp1); fprintf(j,",\n");
+    if(!se && !cfg.mergeEnabled){ writeDetail("read2_after_filtering",post2); fprintf(j,",\n"); }
     fprintf(j,"  \"command\": \"xfastp\"\n");
     fprintf(j,"}\n");
     fclose(j);
@@ -2395,6 +2546,30 @@ static void discoverOverRep(const char* path,int threads,int seqlen,
     }
 }
 
+// fastp enables polyG tail trimming automatically for two-colour instruments,
+// decided from the name of the first read of in1 (Evaluator::isTwoColorSystem).
+static bool isRegularFile(const std::string& p){
+    struct stat st; return !p.empty() && stat(p.c_str(),&st)==0 && S_ISREG(st.st_mode);
+}
+static bool detectTwoColorSystem(const std::string& path){
+    static const char* const kPrefix[] = {"@FS","@MN","@SH","@NS","@NB","@NDX",
+                                           "@VL","@VH","@A","@NA","@LH"};
+    gzFile gz = gzopen(path.c_str(),"rb");
+    if(!gz) return false;
+    char buf[8192]; bool twoColor=false;
+    while(gzgets(gz,buf,sizeof(buf))){
+        size_t n=strlen(buf);
+        while(n && (buf[n-1]=='\n'||buf[n-1]=='\r')) buf[--n]=0;
+        if(n==0) continue;
+        if(buf[0]!='@') continue;      // fastp skips lines until the first header
+        for(size_t i=0;i<sizeof(kPrefix)/sizeof(kPrefix[0]);i++)
+            if(strncmp(buf,kPrefix[i],strlen(kPrefix[i]))==0) twoColor=true;
+        break;
+    }
+    gzclose(gz);
+    return twoColor;
+}
+
 // ───────────────────────────── CLI ─────────────────────────────
 static void usage(){
     fprintf(stderr,
@@ -2431,7 +2606,10 @@ int main(int argc,char** argv){
         else if(a=="--disable_quality_filtering") cfg.qualFilterEnabled=false;
         else if(a=="--disable_length_filtering") cfg.lengthFilterEnabled=false;
         else if(a=="--low_complexity_filter") cfg.lowComplexityFilter=true;
-        else if(a=="--complexity_threshold"){ cfg.complexityThreshold=atof(next().c_str())/100.0; cfg.lowComplexityFilter=true; }
+        else if(a=="--complexity_threshold"){
+            int t=atoi(next().c_str());
+            cfg.complexityThreshold=(double)std::min(100,std::max(0,t))/100.0;
+        }
         // trimming
         else if(a=="--trim_front1") cfg.trimFront1=atoi(next().c_str());
         else if(a=="--trim_front2"){ cfg.trimFront2=atoi(next().c_str()); front2Given=true; }
@@ -2451,7 +2629,7 @@ int main(int argc,char** argv){
         else if(a=="--cut_right_window_size") cfg.cutWindowRight=atoi(next().c_str());
         else if(a=="--cut_right_mean_quality") cfg.cutQualRight=atoi(next().c_str());
         // poly
-        else if(a=="--trim_poly_g") cfg.polyGEnabled=true;
+        else if(a=="--trim_poly_g") cfg.polyGMode=1;
         else if(a=="--poly_g_min_len") cfg.polyGMinLen=atoi(next().c_str());
         else if(a=="--trim_poly_x") cfg.polyXEnabled=true;
         else if(a=="--poly_x_min_len") cfg.polyXMinLen=atoi(next().c_str());
@@ -2512,7 +2690,7 @@ int main(int argc,char** argv){
         else if(a=="-p") cfg.parseThreads=atoi(next().c_str());
         else if(a=="-d") cfg.decompThreads=atoi(next().c_str());
         else if(a=="-c") cfg.chunkBytes=atoll(next().c_str())<<20;
-        else if(a=="--no-polyg"||a=="--disable_trim_poly_g") cfg.polyGEnabled=false;
+        else if(a=="--no-polyg"||a=="--disable_trim_poly_g") cfg.polyGMode=2;
         else if(a=="--no-adapter"||a=="--disable_adapter_trimming") cfg.adapterEnabled=false;
         // deprecated cut_by_quality aliases (fastp maps these to cut_front/tail/right)
         else if(a=="--cut_by_quality5") cfg.cutFront=true;
@@ -2520,14 +2698,19 @@ int main(int argc,char** argv){
         else if(a=="--cut_by_quality_aggressive") cfg.cutRight=true;
         else if(a=="--dont_eval_duplication") cfg.dupEval=false;
         else if(a=="--dedup"){ cfg.dedup=true; cfg.dupEval=true; }
-        else if(a=="--dup_calc_accuracy") cfg.dupAccuracy=atoi(next().c_str());
+        else if(a=="--dup_calc_accuracy"){ cfg.dupAccuracy=atoi(next().c_str()); cfg.dupAccuracyGiven=true; }
         else if(a=="-h"||a=="--help"){ usage(); return 0; }
         else { fprintf(stderr,"unknown arg: %s\n",a.c_str()); usage(); return 1; }
     }
     if(!front2Given) cfg.trimFront2=cfg.trimFront1;
     if(!tail2Given) cfg.trimTail2=cfg.trimTail1;
     if(!maxLen2Given) cfg.maxLen2=cfg.maxLen1;
-    if(cfg.dedup && cfg.dupAccuracy==1) cfg.dupAccuracy=3;
+    // fastp: with a single -a adapter and no --adapter_sequence_r2 / no
+    // --detect_adapter_for_pe, R2 uses the same adapter sequence
+    if(cfg.adapterSeq2=="auto" && !cfg.detectAdapterForPE && cfg.adapterSeq1!="auto")
+        cfg.adapterSeq2 = cfg.adapterSeq1;
+    if(!cfg.dupAccuracyGiven) cfg.dupAccuracy = cfg.dedup ? 3 : 1;
+    else cfg.dupAccuracy = std::min(6, std::max(1, cfg.dupAccuracy));
     if(cfg.splitOut && cfg.splitNumber>0) cfg.workers=cfg.splitNumber;
     if(cfg.mergeEnabled) cfg.correctionEnabled=true;   // fastp auto-enables correction for merge
     cfg.anyTrim = cfg.trimFront1||cfg.trimFront2||cfg.trimTail1||cfg.trimTail2||
@@ -2553,6 +2736,12 @@ int main(int argc,char** argv){
         }
     }
     if(cfg.in1.empty()){ usage(); return 1; }
+    // polyG: fastp evaluates only for regular files that are not stdin
+    if(cfg.polyGMode==1) cfg.polyGEnabled=true;
+    else if(cfg.polyGMode==2) cfg.polyGEnabled=false;
+    else cfg.polyGEnabled = !cfg.inputFromSTDIN && isRegularFile(cfg.in1) &&
+                            (cfg.in2.empty() || isRegularFile(cfg.in2)) &&
+                            detectTwoColorSystem(cfg.in1);
     if(cfg.overrepEnabled){
         discoverOverRep(cfg.in1.c_str(),cfg.decompThreads,151,cfg.overRepCand[0]);
         if(!cfg.in2.empty()) discoverOverRep(cfg.in2.c_str(),cfg.decompThreads,151,cfg.overRepCand[1]);

@@ -36,7 +36,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <libdeflate.h>
-#include "isa-l/igzip_lib.h"
+#include <igzip_lib.h>   // rapidgzip's embedded ISA-L (flat include layout)
 #include <malloc.h>
 #include <zlib.h>
 

@@ -1,15 +1,15 @@
 # xfastp: build from source. All paths are relative to this Makefile.
 ROOT   := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
-ISAL   := $(ROOT)/deps/isalfork
+ISAL   := $(ROOT)/deps/rapidgzip/librapidarchive/src/external/isa-l
 RGINC  := $(ROOT)/deps/rapidgzip/librapidarchive/src
 BUILD  := $(ROOT)/build
 
 CXX        := g++
 CXXFLAGS   := -O3 -std=gnu++17 -mavx2 -Wno-attributes -DNDEBUG \
-              -I$(RGINC) -I$(ISAL)/include -I$(ISAL)/include/isa-l
-# rapidgzip uses ISA-L as its DEFLATE backend (see src/gzrapid.cpp)
+              -I$(RGINC) -I$(ISAL)/include
+# rapidgzip uses its embedded ISA-L 2.32.1 as the DEFLATE backend (see src/gzrapid.cpp)
 RGFLAGS    := -DLIBRAPIDARCHIVE_WITH_ISAL
-LDFLAGS    := -L$(ISAL)/lib -lisal -ldeflate -lz -lpthread
+LDFLAGS    := -L$(ISAL)/.libs -lisal -ldeflate -lz -lpthread
 
 TARGET := $(ROOT)/xfastp
 OBJ    := $(BUILD)/gzrapid_isal.o

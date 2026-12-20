@@ -24,13 +24,16 @@ the compatibility table.
 
 ## Building
 
-Requirements: a C++17 compiler with AVX2 support, ISA-L
-(github.com/intel/isa-l), rapidgzip (github.com/mxmlnkn/rapidgzip, used through
-the small C shim in src/gzrapid.cpp), and libdeflate/zlib.
+Requirements: a C++17 compiler with AVX2 support, rapidgzip
+(github.com/mxmlnkn/rapidgzip, used through the small C shim in src/gzrapid.cpp),
+and libdeflate/zlib. rapidgzip embeds ISA-L 2.32.1 as its DEFLATE backend; xfastp
+builds and links against that embedded copy, so no separate ISA-L install is
+needed. Note that ISA-L 2.32.1 is required: rapidgzip passes a const dictionary
+to isal_inflate_set_dict, which older ISA-L versions do not accept.
 
-The Makefile expects ISA-L under deps/isalfork and rapidgzip under
-deps/rapidgzip. It compiles the shim from source with ISA-L as the DEFLATE
-backend and produces ./xfastp:
+The Makefile expects rapidgzip under deps/rapidgzip (with its submodules
+initialized: git submodule update --init --recursive). It compiles the shim from
+source and produces ./xfastp:
 
 ```bash
 make

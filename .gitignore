@@ -1,4 +1,4 @@
-# Only the C++ program (xfastp/xfastp.cpp + Makefile) is tracked in git.
+# Only the C++ program (src/*.cpp + Makefile) is tracked in git.
 # Everything else stays on disk but is ignored.
 
 # Papers, figures, benchmark data/logs/scripts
@@ -10,27 +10,26 @@ bench/
 *.pdf
 *.png
 
-# Third-party checkouts (they carry their own .git)
+# Third-party / reference checkouts (they carry their own .git)
 fastp/
-fastp_work/
-fastp_measure/
-rapidgzip/
 deps/
-rg/
 out/
 data/
+
+# Paper workspace (separate git repository)
+xfastp_paper/
 
 # Build artifacts and binaries
 *.o
 *.a
 *.so
 *.so.*
-xfastp/xfastp
-fastp_base
-xfastp/*.bak
-xfastp/*.nb8
-xfastp/*.pre_*
-xfastp/*.mavx2
+xfastp
+build/
+src/*.bak
+src/*.nb8
+src/*.pre_*
+src/*.mavx2
 Makefile.bak
 
 # Indexes and large intermediates

@@ -24,21 +24,29 @@ the compatibility table.
 
 ## Building
 
-Requirements: a C++17 compiler with AVX2 support, rapidgzip
-(github.com/mxmlnkn/rapidgzip, used through the small C shim in src/gzrapid.cpp),
-and libdeflate/zlib. rapidgzip embeds ISA-L 2.32.1 as its DEFLATE backend; xfastp
-builds and links against that embedded copy, so no separate ISA-L install is
-needed. Note that ISA-L 2.32.1 is required: rapidgzip passes a const dictionary
-to isal_inflate_set_dict, which older ISA-L versions do not accept.
+Requirements: a C++17 compiler with AVX2 support, nasm >= 2.14, autotools,
+and libdeflate/zlib. Clone with submodules:
 
-The Makefile expects rapidgzip under deps/rapidgzip (with its submodules
-initialized: git submodule update --init --recursive). It compiles the shim from
-source and produces ./xfastp:
+```bash
+git clone --recurse-submodules https://github.com/liqg/xfastp.git
+# or, if already cloned:
+git submodule update --init --recursive
+```
+
+rapidgzip is a submodule under `deps/rapidgzip` and embeds ISA-L 2.32.1 as its
+DEFLATE backend. ISA-L 2.32.1 is required: rapidgzip passes a const dictionary
+to `isal_inflate_set_dict`, which older ISA-L versions do not accept. `make`
+builds ISA-L from rapidgzip's embedded source into `build/isal` (statically
+linked, so the final binary has no runtime dependency on libisal), compiles the
+C shim in `src/gzrapid.cpp`, and produces `./xfastp`:
 
 ```bash
 make
 ./xfastp -i R1.fq.gz -I R2.fq.gz -o out1.fq -O out2.fq
 ```
+
+If nasm or libtoolize are not on PATH, set `NASM_PREFIX` / `LIBTOOL_PREFIX`
+(the build expects `<prefix>/bin/nasm` and `<prefix>/bin/libtoolize`).
 
 `make clean` removes the build directory and the binary.
 

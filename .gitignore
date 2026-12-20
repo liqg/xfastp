@@ -1,11 +1,15 @@
 # Deny by default; re-include only what is tracked.
 *
 !.gitignore
+!.gitmodules
 !Makefile
 !LICENSE
 !README.md
 !src/
 !src/*.cpp
+!scripts/
+!scripts/*
+!deps/
+!deps/rapidgzip
 
 # Future additions (add here when the files exist):
-#   !deps/rapidgzip/    (or keep as a submodule)

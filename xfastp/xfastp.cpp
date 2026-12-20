@@ -56,6 +56,7 @@ static std::mutex g_tm2;
 static void addT(double& a,double v){ std::lock_guard<std::mutex> l(g_tm2); a+=v; }
 static double threadCpu(){ timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID,&ts); return ts.tv_sec+ts.tv_nsec*1e-9; }
 static double g_procCpu=0;
+static double g_decCpu=0,g_readCpu=0,g_writeCpu=0;   // --profile: thread cpu by role
 
 // ── phase profiling (--profile) ───────────────────────────────────────────────
 // Per-phase rdtsc accumulators inside the worker. Off by default: the timers
@@ -1829,6 +1830,7 @@ struct Pipeline {
 
     // Writer: flush batches in strict seq order to all sinks.
     void writerLoop(){
+        double cpu0=g_profile?threadCpu():0;
         while(true){
             BatchOutput bo;
             {
@@ -1839,6 +1841,7 @@ struct Pipeline {
                     pending.erase(g_nextWrite);
                     g_nextWrite++;
                 } else {
+                    if(g_profile) addT(g_writeCpu,threadCpu()-cpu0);
                     return; // all batches written
                 }
             }
@@ -1862,10 +1865,11 @@ struct Pipeline {
     // std::thread for R2 on every batch.
     void decLoop(int which){
         auto& cv = which==0 ? cvDec1 : cvDec2;
+        double cpu0=g_profile?threadCpu():0;
         while(true){
             std::unique_lock<std::mutex> l(decMtx);
             cv.wait(l,[&]{ return (which==0?dec1job:dec2job) || decExit; });
-            if(decExit) return;
+            if(decExit){ if(g_profile) addT(g_decCpu,threadCpu()-cpu0); return; }
             Batch* b=decBatch;
             l.unlock();
             if(which==0) f1.scanInto(b->raw1,cfg.chunkBytes);
@@ -1877,6 +1881,7 @@ struct Pipeline {
     }
     void readerLoop(){
         long produced=0;
+        double cpu0=g_profile?threadCpu():0;
         while(!stop.load()){
             if(cfg.readsToProcess>0 && produced>=cfg.readsToProcess){
                 { std::lock_guard<std::mutex> l(mtx); stop.store(true); cvWorker.notify_all(); }
@@ -1956,6 +1961,7 @@ struct Pipeline {
             g_readerDone=true;
         }
         cvSeq.notify_all();
+        if(g_profile) addT(g_readCpu,threadCpu()-cpu0);
     }
     void workerLoop(int tid){
         Worker& w=*workers[tid];
@@ -2393,9 +2399,9 @@ static void discoverOverRep(const char* path,int threads,int seqlen,
 static void usage(){
     fprintf(stderr,
       "usage: xfastp -i R1.gz [-I R2.gz] [-o out1.fq -O out2.fq] [-j report.json]\n"
-      "          [-w workers] [-d decomp_threads] [-c chunk_MB]  (default 4/1/64)\n"
+      "          [-w|--thread workers] [-d decomp_threads] [-c chunk_MB]  (default 4/1/64)\n"
       "          [-a adapter_seq] [--detect_adapter_for_pe] [--no-polyg] [--no-adapter]\n"
-      "          [--compress_engine isal|libdeflate] [-z compression_level]\n          [--profile]  per-phase timing breakdown (adds ~25% processing overhead)\n"
+      "          [--compress_engine isal|libdeflate] [-z compression_level]\n          [--profile]  per-phase timing breakdown (adds ~25%% processing overhead)\n"
       "          (-I omitted => single-end; -a auto-detects adapter for SE)\n");
 }
 int main(int argc,char** argv){
@@ -2585,15 +2591,25 @@ int main(int argc,char** argv){
     long procReads=0; for(auto* w:p.workers) procReads+=w->pre1.reads;
     fprintf(stderr,"[xfastp] PROC: %.3f cpu-s for %ld reads = %.2f M reads/cpu-s\n",
             g_procCpu, procReads, procReads/1e6/g_procCpu);
-    {
+    if(g_profile){
+        // calibrate tsc against the monotonic clock
+        double c0=now(); uint64_t t0=__rdtsc();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        uint64_t t1=__rdtsc(); double c1=now();
+        double hz=(double)(t1-t0)/(c1-c0);
+        fprintf(stderr,"[xfastp] PROF tsc_hz=%.0f reads=%ld\n",hz,procReads);
+        fprintf(stderr,"[xfastp] PROF thread cpu-s: worker=%.3f dec=%.3f reader=%.3f writer=%.3f\n",
+                g_procCpu,g_decCpu,g_readCpu,g_writeCpu);
         uint64_t sum=0; for(int i=0;i<PH_N;i++) sum+=g_ph[i].load();
         if(sum>0){
-            fprintf(stderr,"[xfastp] PHASES (share of measured worker time):\n");
+            fprintf(stderr,"[xfastp] PROF phase seconds (rdtsc/hz):\n");
             for(int i=0;i<PH_N;i++){
                 uint64_t v=g_ph[i].load();
                 if(!v) continue;
-                fprintf(stderr,"[xfastp]   %-10s %5.1f%%\n",g_phName[i],100.0*v/sum);
+                fprintf(stderr,"[xfastp]   %-10s %8.3f s  %5.1f%%\n",g_phName[i],
+                        (double)v/hz,100.0*v/sum);
             }
+            fprintf(stderr,"[xfastp] PROF measured phase total=%.3f s\n",(double)sum/hz);
         }
     }
     fprintf(stderr,"[xfastp] time used: %.3f s\n", t1-t0);

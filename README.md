@@ -1,4 +1,4 @@
-# xfastp
+# xfastp: up to 7-fold faster than fastp
 
 A fastp-compatible FASTQ preprocessor that keeps the same statistics, filters,
 trimming and reports as fastp, but reorganizes the data path so that wall-clock

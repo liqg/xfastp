@@ -77,13 +77,17 @@ struct alignas(64) PhAcc { uint64_t v[PH_N]; };
 static const int kPhSlots=128;
 static PhAcc g_phSlots[kPhSlots];
 static std::atomic<int> g_phNext{0};
-static PhAcc* phSlot(){
-    static thread_local PhAcc* s=nullptr;
-    if(!s){
+// Namespace-scope thread_local: constant-initialized, so the access is a plain
+// TLS load with no guard. A function-local static thread_local costs a call per
+// timed scope, which at one thread is more than the uncontended atomic it
+// replaced.
+static thread_local PhAcc* tl_phSlot=nullptr;
+static inline PhAcc* phSlot(){
+    if(!tl_phSlot){
         int i=g_phNext.fetch_add(1,std::memory_order_relaxed);
-        s=&g_phSlots[i<kPhSlots?i:kPhSlots-1];
+        tl_phSlot=&g_phSlots[i<kPhSlots?i:kPhSlots-1];
     }
-    return s;
+    return tl_phSlot;
 }
 static uint64_t phSum(int p){
     uint64_t t=0;

@@ -19,8 +19,8 @@ quality-control, duplication, trimming, filtering and statistics kernels and
 compress their batch in parallel. A single writer flushes batches in input order,
 so output is deterministic.
 
-On 100 million human read pairs, xfastp is about 3.5x faster than fastp 1.4.0 on
-plain gzip input and 6.6x on BGZF input, with byte-identical FASTQ output on the
+On 100 million human read pairs, xfastp is about 3.8x faster than fastp 1.4.0 on
+plain gzip input and 7.1x on BGZF input, with byte-identical FASTQ output on the
 tested option paths. See the paper at https://github.com/liqg/xfastp_paper for
 the full benchmarks and the compatibility table.
 

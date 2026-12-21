@@ -21,8 +21,8 @@ so output is deterministic.
 
 On 100 million human read pairs, xfastp is about 3.5x faster than fastp 1.4.0 on
 plain gzip input and 6.6x on BGZF input, with byte-identical FASTQ output on the
-tested option paths. See the paper in xfastp_paper/ for the full benchmarks and
-the compatibility table.
+tested option paths. See the paper at https://github.com/liqg/xfastp_paper for
+the full benchmarks and the compatibility table.
 
 ## Building
 
@@ -65,7 +65,7 @@ Options mirror fastp's; `--profile` prints a per-phase timing breakdown.
 
 - src/xfastp.cpp — the preprocessor
 - src/gzrapid.cpp — C shim around rapidgzip's parallel gzip reader
-- xfastp_paper/ — manuscript, figures, benchmarks and compatibility checks (separate git repository)
+- xfastp_paper/ — manuscript, figures, benchmarks and compatibility checks (separate repository: https://github.com/liqg/xfastp_paper)
 
 ## License
 

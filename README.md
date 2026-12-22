@@ -26,7 +26,24 @@ plain gzip input and **7.1x** on BGZF input, with byte-identical FASTQ output on
 tested option paths. See the paper at https://github.com/liqg/xfastp_paper for
 the full benchmarks and the compatibility table.
 
-## Building
+## Installation
+
+### Option 1: download the binary
+
+Download the static Linux x86-64 binary from the
+[latest release](https://github.com/liqg/xfastp/releases/latest):
+
+```bash
+curl -L -o xfastp \
+  https://github.com/liqg/xfastp/releases/download/v0.1.0/xfastp-linux-x86_64-static-v0.1.0
+chmod +x xfastp
+./xfastp -i R1.fq.gz -I R2.fq.gz -o out1.fq -O out2.fq
+```
+
+It is fully statically linked (no runtime dependency on glibc or libstdc++), so
+it runs on older systems such as CentOS 7. It requires a CPU with AVX2.
+
+### Option 2: build from source
 
 Requirements: a C++17 compiler with AVX2 support, nasm >= 2.14, autotools,
 and libdeflate/zlib. Clone with submodules:
@@ -37,21 +54,17 @@ git clone --recurse-submodules https://github.com/liqg/xfastp.git
 git submodule update --init --recursive
 ```
 
-rapidgzip is a submodule under `deps/rapidgzip` and embeds ISA-L 2.32.1 as its
-DEFLATE backend. ISA-L 2.32.1 is required: rapidgzip passes a const dictionary
-to `isal_inflate_set_dict`, which older ISA-L versions do not accept. `make`
-builds ISA-L from rapidgzip's embedded source into `build/isal` (statically
-linked, so the final binary has no runtime dependency on libisal), compiles the
-C shim in `src/gzrapid.cpp`, and produces `./xfastp`:
+`make` builds ISA-L 2.32.1 from rapidgzip's embedded source into `build/isal`
+(ISA-L 2.32.1 is required: rapidgzip passes a const dictionary to
+`isal_inflate_set_dict`, which older versions do not accept), compiles the C
+shim in `src/gzrapid.cpp`, and links a static `./xfastp`:
 
 ```bash
 make
 ./xfastp -i R1.fq.gz -I R2.fq.gz -o out1.fq -O out2.fq
 ```
 
-If nasm or libtoolize are not on PATH, set `NASM_PREFIX` / `LIBTOOL_PREFIX`
-(the build expects `<prefix>/bin/nasm` and `<prefix>/bin/libtoolize`).
-
+If nasm or libtoolize are not on PATH, set `NASM_PREFIX` / `LIBTOOL_PREFIX`.
 `make clean` removes the build directory and the binary.
 
 ## Usage

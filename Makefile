@@ -9,7 +9,9 @@ CXXFLAGS   := -O3 -std=gnu++17 -mavx2 -Wno-attributes -DNDEBUG \
               -I$(RGINC) -I$(ROOT)/deps/rapidgzip/librapidarchive/src/external/isa-l/include
 # rapidgzip uses its embedded ISA-L 2.32.1 as the DEFLATE backend (see src/gzrapid.cpp)
 RGFLAGS    := -DLIBRAPIDARCHIVE_WITH_ISAL
-LDFLAGS    := $(ISAL)/lib/libisal.a -ldeflate -lz -lpthread
+# Link fully static: no runtime dependency on glibc/libstdc++, so the binary
+# runs on older systems (e.g. CentOS 7) like the genlens release build.
+LDFLAGS    := -static $(ISAL)/lib/libisal.a -ldeflate -lz -lpthread
 
 TARGET := $(ROOT)/xfastp
 OBJ    := $(BUILD)/gzrapid_isal.o

@@ -26,6 +26,11 @@ plain gzip input and **7.1x** on BGZF input, with byte-identical FASTQ output on
 tested option paths. See the paper at https://github.com/liqg/xfastp_paper for
 the full benchmarks and the compatibility table.
 
+![Figure 1. End-to-end throughput and CPU breakdown of xfastp and fastp 1.4.0.
+(a-d) wall-clock time over the processing-thread grid for plain gzip and BGZF
+input with uncompressed or gzip output; (e) per-role CPU at one processing
+thread; (f) per-phase CPU at one processing thread.](docs/figure1.png)
+
 ## Installation
 
 ### Option 1: download the binary

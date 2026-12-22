@@ -11,5 +11,7 @@
 !scripts/*
 !deps/
 !deps/rapidgzip
+!docs/
+!docs/*.png
 
 # Future additions (add here when the files exist):

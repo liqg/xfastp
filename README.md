@@ -1,8 +1,10 @@
-# xfastp: up to 7-fold faster than fastp
+# xfastp: up to 7-fold faster FASTQ preprocessing — a research prototype
 
 A fastp-compatible FASTQ preprocessor that keeps the same statistics, filters,
 trimming and reports as fastp, but reorganizes the data path so that wall-clock
-time approaches the cost of decompression alone.
+time approaches the cost of decompression alone. xfastp is a research prototype,
+not a replacement for fastp; it exists to measure how much of the cost of FASTQ
+preprocessing can be avoided without changing results.
 
 xfastp is an optimization of fastp's design: it follows fastp's options, filters and
 algorithms so that the output is comparable, but it does not link to or include any
@@ -19,8 +21,8 @@ quality-control, duplication, trimming, filtering and statistics kernels and
 compress their batch in parallel. A single writer flushes batches in input order,
 so output is deterministic.
 
-On 100 million human read pairs, xfastp is about 3.8x faster than fastp 1.4.0 on
-plain gzip input and 7.1x on BGZF input, with byte-identical FASTQ output on the
+On 100 million human read pairs, xfastp is about **3.8x** faster than fastp 1.4.0 on
+plain gzip input and **7.1x** on BGZF input, with byte-identical FASTQ output on the
 tested option paths. See the paper at https://github.com/liqg/xfastp_paper for
 the full benchmarks and the compatibility table.
 

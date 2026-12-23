@@ -901,7 +901,7 @@ struct FilterResult {
 
 struct AdapterResult {
     long trimmedReads=0, trimmedBases=0;
-    std::map<std::string,long> counts[2];
+    std::map<std::string,long,std::less<>> counts[2];
     void add(const AdapterResult& o){
         trimmedReads+=o.trimmedReads; trimmedBases+=o.trimmedBases;
         for(int k=0;k<2;k++) for(auto& kv:o.counts[k]) counts[k][kv.first]+=kv.second;
@@ -909,7 +909,7 @@ struct AdapterResult {
     // Mirror fastp FilterResult::addAdapterTrimmed: record the trimmed-off
     // tail of a read (the detected adapter) into the per-end histogram, with
     // the same low-complexity / cardinality guards.
-    static bool lowComplexity(const std::string& a){
+    static bool lowComplexity(std::string_view a){
         int diff=0;
         for(size_t i=0;i+1<a.size();i++) if(a[i]!=a[i+1]) diff++;
         return diff < (int)(a.size()/2);
@@ -918,12 +918,12 @@ struct AdapterResult {
     // addAdapterTrimmed() then skips the mate as well
     bool addTrimmed(const char* s,int len,int k){
         if(len<=0) return true;
-        std::string a(s,(size_t)len);
+        std::string_view a(s,(size_t)len);
         auto& m=counts[k];
         auto it=m.find(a);
         if(it!=m.end()){ it->second++; return true; }
         if(m.size()>20000 || (m.size()>5000 && lowComplexity(a))) return false;
-        m[a]=1;
+        m.emplace(std::string(a),1);
         return true;
     }
 };

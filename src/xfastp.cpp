@@ -1317,7 +1317,7 @@ struct PostGuard1 {
     }
 };
 
-static bool processPair(FqRead& a, FqRead& b, bool isizeOwner,
+static bool processPair(FqRead& a, FqRead& b,
                         Worker& w, const Config& cfg, Duplicate* dup) {
     FqRead& r1=a; FqRead& r2=b;   // trim in place so the sink sees trimmed reads
     { PhT _t(PH_PRESTAT); w.pre1.statRead(r1); w.pre2.statRead(r2); }
@@ -1351,8 +1351,13 @@ static bool processPair(FqRead& a, FqRead& b, bool isizeOwner,
     if(both && cfg.polyGEnabled){ trimPolyG(r1,w,cfg.polyGMinLen); trimPolyG(r2,w,cfg.polyGMinLen); }
 
     // overlap analysis + adapter trim (PE, default enabled)
+    // fastp evaluates the insert-size histogram on thread 0 only, which makes
+    // the reported histogram a sample of whatever thread 0 happened to process.
+    // xfastp records every pair: the analysis already runs on every thread when
+    // adapter trimming or correction is on, and the report then no longer
+    // depends on how batches were handed out.
     OvResult ov={false,0,0,0}, ovA={false,0,0,0};
-    if(both && (cfg.adapterEnabled || isizeOwner || cfg.correctionEnabled)){
+    if(both){
         char rc[512];
         { PhT _t(PH_REVCOMP); revcomp(r2.seq,rc,r2.seqLen); }
         { PhT _t(PH_OVERLAP);
@@ -1363,7 +1368,7 @@ static bool processPair(FqRead& a, FqRead& b, bool isizeOwner,
                                 cfg.overlapDiffLimit,cfg.overlapRequire,cfg.overlapDiffPercent)
             : ov; }
     }
-    if(both && isizeOwner){
+    if(both){
         int isize = cfg.insertSizeMax;               // fastp: non-overlapping -> insertSizeMax
         if(ov.ov){
             if(ov.offset>0) isize=r1.seqLen+r2.seqLen-ov.ovlen+ft1+ft2;
@@ -2164,7 +2169,7 @@ struct Pipeline {
                 }
             } else {
                 for(int i=0;i<n;i++){
-                    bool pass=processPair(b.r1[i],b.r2[i], tid==0, w, cfg, dup);
+                    bool pass=processPair(b.r1[i],b.r2[i], w, cfg, dup);
                     if(pass){
                         if(b.r1[i].written){ /* already routed to merged out */ }
                         else if(cfg.mergeEnabled && (b.r1[i].merged || cfg.includeUnmerged)){

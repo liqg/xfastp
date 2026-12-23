@@ -22,6 +22,7 @@
 #include <cstring>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <map>
 #include <chrono>
@@ -495,7 +496,9 @@ struct Config {
     // reports
     bool htmlEnabled=false; std::string reportTitle="fastp report";
     bool overrepEnabled=false; int overrepSampling=20;
-    std::map<std::string,long> overRepCand[2];
+    // std::less<> enables heterogeneous lookup, so the per-read sampling below
+    // can query with a string_view instead of constructing a std::string key.
+    std::map<std::string,long,std::less<>> overRepCand[2];
     bool dupEval=true, dedup=false; int dupAccuracy=1; bool dupAccuracyGiven=false;
 
     // extra outputs
@@ -737,8 +740,8 @@ struct Stats {
     std::vector<unsigned char> cls;
     std::vector<signed char> val;
     // overrep: candidate set + sampled counts (only used when enabled)
-    const std::map<std::string,long>* orCand=nullptr;
-    std::map<std::string,long> orCount;
+    const std::map<std::string,long,std::less<>>* orCand=nullptr;
+    std::map<std::string,long,std::less<>> orCount;
     int orSampling=20;
     long orReads=0;
 
@@ -772,7 +775,7 @@ struct Stats {
             for(int s=0;s<5;s++){
                 int step=steps[s];
                 for(int i=0;i+step<len;i++){
-                    auto it=orCand->find(std::string(sq+i,step));
+                    auto it=orCand->find(std::string_view(sq+i,step));
                     if(it!=orCand->end()){ orCount[it->first]++; i+=step; }
                 }
             }
@@ -2526,12 +2529,12 @@ static void splitInterleaved(const char* in,std::string& o1,std::string& o2,int 
 // fastp Evaluator::computeOverRepSeq — discover candidate over-represented
 // sequences from the first ~10000 reads via k-mer counting.
 static void discoverOverRep(const char* path,int threads,int seqlen,
-                            std::map<std::string,long>& out){
+                            std::map<std::string,long,std::less<>>& out){
     GzReader* gz=gzreader_open(path,threads);
     if(!gz) return;
     std::vector<char> buf; size_t len=0,tail=0; bool eof=false;
     const size_t chunk=4u<<20;
-    std::map<std::string,long> counts;
+    std::map<std::string,long,std::less<>> counts;
     long bases=0;
     const long BASE_LIMIT=151L*10000;
     size_t recs=0;
@@ -2558,8 +2561,10 @@ static void discoverOverRep(const char* path,int threads,int seqlen,
             for(int s=0;s<5;s++){
                 int step=steps[s];
                 for(int i=0;i+step<rlen;i++){
-                    std::string k(seq+i,step);
-                    if(counts.count(k)) counts[k]++; else counts[k]=1;
+                    std::string_view k(seq+i,step);
+                    auto it=counts.find(k);
+                    if(it!=counts.end()) it->second++;
+                    else counts.emplace(std::string(k),1);
                 }
             }
             bases+=rlen; recs++;
